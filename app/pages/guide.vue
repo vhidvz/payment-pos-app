@@ -65,6 +65,19 @@
           <p>
             The link to the terminal is checked for corruption but <strong>not encrypted</strong> — keep it on a network you trust.
           </p>
+          <h3>Two readers on one PC</h3>
+          <p>
+            A shop may run two terminals from one PC — say, one an online shop handed over for its orders and the shop's own at the
+            counter. On <NuxtLink to="/providers">Providers</NuxtLink>, <em>Add a reader</em>: pick its kind, give it a name such as
+            <code>counter</code>, then set its address on its page. Each reader answers at its own name —
+            <code>/api/v1/providers/counter/functions/purchase/invoke</code> — and keeps its own connection, so the two take payments at
+            the same time. <code>/api/v1/providers/active/…</code> still means the active reader, and a reader is removed only when it is
+            not the active one and not in the middle of a sale.
+          </p>
+          <p>
+            Adding, changing or removing the shop's own reader leaves the fingerprint of the active one as it was, so a service that
+            accepted the active reader keeps trusting it; each reader's own fingerprint is in <code>posture.instanceDigests</code>.
+          </p>
         </GlassCard>
 
         <!-- ------------------------------------------------------- operations -->
@@ -184,7 +197,7 @@
             <dt>Webhook events</dt>
             <dd>Tell a server elsewhere when this machine changes — the lock opened, the password removed, settings changed, the terminal repointed. Messages follow Standard Webhooks (<code>webhook-id</code>, <code>webhook-timestamp</code>, <code>webhook-signature</code>), so any server verifies them with an existing library. Undelivered messages are retried for 72 hours.</dd>
             <dt>Signed receipts</dt>
-            <dd>Every successful operation on the active terminal gains <code>attestation</code>: a JWS (HS256) holding the request, the reply and the machine's posture from before the operation, plus <code>postureChanged</code>, <code>iat</code> and a unique <code>jti</code>. A receiver should verify it, trust its claims rather than the JSON around it, want <code>postureChanged: false</code> and <code>provider</code> equal to <code>posture.activeProvider</code>, and store <code>jti</code> so one receipt pays for one sale.</dd>
+            <dd>Every successful operation on the active reader — and on any other reader that drives a real terminal — gains <code>attestation</code>: a JWS (HS256) holding the request, the reply, the reader (<code>provider</code>, <code>providerKind</code>) and the machine's posture from before the operation, plus <code>postureChanged</code>, <code>iat</code> and a unique <code>jti</code>. A sandbox reader is signed only while it is the active one. A receiver should verify it, trust its claims rather than the JSON around it, want <code>postureChanged: false</code>, want <code>provider</code> to be the reader it accepted (<code>posture.activeProvider</code> when it calls the active one) and <code>posture.instanceDigests[provider]</code> to equal the fingerprint it recorded for that reader, and store <code>jti</code> so one receipt pays for one sale.</dd>
           </dl>
 
           <h3>Events a webhook can receive</h3>
@@ -305,9 +318,10 @@ const ENDPOINTS: [string, string, string][] = [
   ['GET', '/api/v1/system', 'Version, active terminal, server address, settings file, data-file state'],
   ['GET/PUT', '/api/v1/settings', 'Read / replace all settings'],
   ['GET', '/api/v1/activity', 'Recent operations'],
-  ['GET', '/api/v1/providers', 'Installed terminal types'],
-  ['GET/PUT', '/api/v1/providers/active', 'Read / switch the active terminal'],
-  ['GET', '/api/v1/providers/{id}', 'Everything about one terminal type'],
+  ['GET', '/api/v1/providers', 'The readers on this PC, each with its kind'],
+  ['POST', '/api/v1/providers', 'Add a reader: { id, kind, config }'],
+  ['GET/PUT', '/api/v1/providers/active', 'Read / switch the active reader'],
+  ['GET/DELETE', '/api/v1/providers/{id}', 'Everything about one reader / remove it (never the active one)'],
   ['GET/PUT', '/api/v1/providers/{id}/config', 'Read / change its configuration'],
   ['GET', '/api/v1/providers/{id}/link', 'Is the terminal reachable right now'],
   ['GET', '/api/v1/providers/{id}/functions[/{fn}]', 'Operation catalogue / one operation'],
@@ -322,7 +336,9 @@ const ERRORS: [string, string, string][] = [
   ['400', 'invalid_params', 'A parameter is missing or wrong — the function spec says which'],
   ['401', 'locked · invalid_password', 'A protected change without an unlocked session / a wrong password'],
   ['404', 'unknown_provider · unknown_function', 'No such terminal type or operation'],
+  ['400', 'invalid_settings · kind_fixed', 'A bad reader name or kind / a reader cannot change its kind — remove it and add a new one'],
   ['409', 'busy', 'Another transaction is running on that terminal — wait for it'],
+  ['409', 'reader_exists · active_reader', 'A reader of that name exists / make another reader active before removing this one'],
   ['409', 'settings_read_only', 'Settings were written by a newer version'],
   ['409', 'admin_file_newer', 'The administrator file is from a newer version; the console stays locked'],
   ['412', 'not_configured · no_password_set', 'Configure the terminal first / there is no password to unlock'],

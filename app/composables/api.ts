@@ -40,7 +40,10 @@ export interface ProviderStatus {
 }
 
 export interface ProviderMeta {
+  /** The reader's name, as it appears in `/api/v1/providers/{id}/…`. */
   id: string
+  /** The terminal kind it drives (`saman-ssp1126`, `sandbox`). */
+  kind: string
   name: string
   vendor: string
   model?: string
@@ -91,7 +94,14 @@ export interface AppBehaviorSettings {
 export interface Settings {
   server: ServerSettings
   app: AppBehaviorSettings
-  providers: { active: string; configs: Record<string, unknown> }
+  providers: { active: string; instances: ProviderInstance[] }
+}
+
+/** One card reader in the settings: its name, its kind (fixed) and its configuration. */
+export interface ProviderInstance {
+  id: string
+  kind: string
+  config: Record<string, unknown> | null
 }
 
 export interface ActivityEntry {
@@ -179,6 +189,8 @@ export interface Posture {
   autoLockMinutes: number
   securityDigest: string
   activeProvider: string
+  /** Every reader's own fingerprint, by name. */
+  instanceDigests: Record<string, string>
 }
 
 export interface EventsStatus {
@@ -291,6 +303,9 @@ export function useApi() {
     provider: (id: string) => request<ProviderDetail>('GET', `/api/v1/providers/${encodeURIComponent(id)}`),
     link: (id: string) => request<LinkStatus>('GET', `/api/v1/providers/${encodeURIComponent(id)}/link`),
     setActive: (id: string) => request<ProviderDetail>('PUT', '/api/v1/providers/active', { id }),
+    addReader: (reader: { id: string; kind: string; config?: Record<string, unknown> }) =>
+      request<ProviderDetail>('POST', '/api/v1/providers', reader),
+    removeReader: (id: string) => request<null>('DELETE', `/api/v1/providers/${encodeURIComponent(id)}`),
     saveProviderConfig: (id: string, config: Record<string, unknown>) =>
       request<Record<string, unknown>>('PUT', `/api/v1/providers/${encodeURIComponent(id)}/config`, config),
     invoke: (id: string, fn: string, params: Record<string, unknown>) =>
