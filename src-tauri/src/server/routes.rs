@@ -397,7 +397,7 @@ async fn plan_readers(
     let mut remove = Vec::new();
     for live in state.registry.all() {
         if wanted.iter().all(|i| i.id != live.id()) {
-            if live.status().await.busy {
+            if in_use(&live).await {
                 return Err(busy_reader(live.id()));
             }
             remove.push(live.id().to_string());
@@ -409,11 +409,19 @@ async fn plan_readers(
     Ok(ReaderChanges { add, remove })
 }
 
+/// A reader may not go while it is transacting, or while it holds a card-first sale open
+/// between its two requests (`posStarterPurchaseInit`, then `…Fin`): dropping it would cut
+/// that sale off with the card already read.
+async fn in_use(reader: &std::sync::Arc<dyn Provider>) -> bool {
+    let s = reader.status().await;
+    s.busy || s.session_open
+}
+
 fn busy_reader(id: &str) -> ApiFailure {
     fail(
         StatusCode::CONFLICT,
         "busy",
-        format!("reader '{id}' is in the middle of a transaction; remove it when it has finished"),
+        format!("reader '{id}' is in the middle of a sale; remove it when the sale has finished or been cancelled"),
     )
 }
 
@@ -639,7 +647,7 @@ async fn delete_provider(
             format!("'{id}' is the active reader: make another reader active before removing it"),
         ));
     }
-    if reader.status().await.busy {
+    if in_use(&reader).await {
         return Err(busy_reader(&id));
     }
     state
@@ -1441,6 +1449,31 @@ mod tests {
         }
         assert_eq!(state.registry.all().len(), 2, "nothing was added");
         assert_eq!(state.settings.get().providers.instances.len(), 2);
+    }
+
+    /// A card-first sale holds its session between two requests (init, then fin): removing
+    /// the reader in between would drop it. Found by the live drive, where a reader mid-sale
+    /// was removed with 204.
+    #[tokio::test]
+    async fn a_reader_holding_a_sale_open_cannot_be_removed() {
+        let state = test_state();
+        let (status, _) = send(&state, "POST", "/api/v1/providers", None,
+            Some(json!({ "id": "counter", "kind": "sandbox", "config": { "latencyMs": 0, "cardPresentDelayMs": 0, "failRate": 0 } }))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, body) = send(&state, "POST", "/api/v1/providers/counter/functions/posStarterPurchaseInit/invoke", None, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(&state, "DELETE", "/api/v1/providers/counter", None, None).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{body}");
+        let mut next = state.settings.get();
+        next.providers.instances.retain(|i| i.id != "counter");
+        let (status, _) = send(&state, "PUT", "/api/v1/settings", None, Some(serde_json::to_value(&next).unwrap())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a settings write cannot drop it either");
+        assert!(state.registry.get("counter").is_some());
+
+        send(&state, "POST", "/api/v1/providers/counter/functions/posStarterPurchaseCancel/invoke", None, Some(json!({}))).await;
+        let (status, _) = send(&state, "DELETE", "/api/v1/providers/counter", None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "free once the sale is closed");
     }
 
     #[tokio::test]
