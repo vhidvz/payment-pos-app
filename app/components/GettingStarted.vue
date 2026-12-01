@@ -59,8 +59,10 @@ const { info: install } = useInstall()
 const settings = ref<Settings | null>(null)
 const events = ref<EventsStatus | null>(null)
 const active = computed(() => props.providers.find((p) => p.active) ?? null)
-const realTerminal = computed(() => props.providers.find((p) => p.id !== 'sandbox') ?? null)
-const { status: link } = useProviderLink(computed(() => (active.value && active.value.id !== 'sandbox' ? active.value.id : '')), 30000)
+// A reader's name says nothing of what it drives: the kind does.
+const isReal = (p: ProviderSummary | null | undefined) => Boolean(p && p.kind !== 'sandbox')
+const realTerminal = computed(() => props.providers.find((p) => isReal(p)) ?? null)
+const { status: link } = useProviderLink(computed(() => (active.value && isReal(active.value) ? active.value.id : '')), 30000)
 
 const STORAGE = 'ledger-pos:getting-started-hidden'
 const hidden = ref(false)
@@ -84,7 +86,7 @@ const steps = computed<Step[]>(() => [...columns.value[0]!.steps, ...columns.val
 const doneCount = computed(() => steps.value.filter((s) => s.done).length)
 
 const columns = computed<{ title: string; steps: Step[] }[]>(() => {
-  const onRealTerminal = Boolean(active.value && active.value.id !== 'sandbox' && active.value.status.configured)
+  const onRealTerminal = Boolean(active.value && isReal(active.value) && active.value.status.configured)
   const run: Step[] = [
     {
       title: 'Try a sale on the sandbox',
@@ -107,7 +109,7 @@ const columns = computed<{ title: string; steps: Step[] }[]>(() => {
     {
       title: 'Take a payment on your terminal',
       text: 'Usually from your till: it asks over HTTP and gets the receipt back as JSON. The guide has ready-to-copy examples.',
-      done: props.activity.some((a) => a.ok && a.provider !== 'sandbox'),
+      done: props.activity.some((a) => a.ok && isReal(props.providers.find((p) => p.id === a.provider))),
       to: '/guide#api',
     },
   ]

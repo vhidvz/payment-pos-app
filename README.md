@@ -148,6 +148,26 @@ The sidebar shows a live terminal light. Green means it is answering.
 > Until then it refuses every connection and the app reports
 > `terminal_unreachable`. Once per power-on, not once per sale.
 
+### Two readers on one PC
+
+A PC may drive several terminals at once — two SSP1126s included, say one an online shop handed
+over for its orders and the shop's own at the counter. **Providers → Add a reader**: pick its
+kind and a name (`a-z`, `0-9`, `-`, up to 32 characters; `active` is reserved, and a kind's
+own name — `saman-ssp1126`, `sandbox` — is only ever a reader of that kind), then set its
+address on its page. Each reader answers at its own name —
+`/api/v1/providers/counter/functions/purchase/invoke` — and keeps its own connection, so two
+sales run side by side; `/api/v1/providers/active/…` still means the active reader. Two readers
+never point at one terminal (the same IP and port, or the same serial port). A reader is
+removed only when it is neither the active one nor in the middle of a sale. Any other name says
+nothing of what the reader drives: read its `kind` (and a receipt's `providerKind`).
+
+Settings from 1.2 become one reader per kind, named after it, so every URL a caller used still
+answers. The file keeps a copy of those readers' settings in 1.2's `providers.configs`, so a
+rollback to 1.2 still finds its terminal; this version never reads that copy — edit
+`providers.instances`. A `PUT /api/v1/settings` that leaves out `providers.instances` (1.2's
+shape, or `active` alone) keeps every reader; one that sends it replaces the list, so read the
+settings fresh right before writing them.
+
 ## API
 
 Base URL `http://127.0.0.1:4373`. Interactive docs at **`/docs`**.
@@ -168,9 +188,10 @@ curl -X POST localhost:4373/api/v1/providers/saman-ssp1126/functions/purchase/in
 | GET | `/api/v1/system` | Version, active terminal, server address, settings file, data-file state |
 | GET/PUT | `/api/v1/settings` | Read / replace all settings |
 | GET | `/api/v1/activity` | Recent operations |
-| GET | `/api/v1/providers` | Installed terminal types |
-| GET/PUT | `/api/v1/providers/active` | Read / switch the active terminal |
-| GET | `/api/v1/providers/{id}` | Everything about one terminal type |
+| GET | `/api/v1/providers` | The readers on this PC, each with its `kind` |
+| POST | `/api/v1/providers` | Add a reader: `{ id, kind, config }` |
+| GET/PUT | `/api/v1/providers/active` | Read / switch the active reader |
+| GET/DELETE | `/api/v1/providers/{id}` | Everything about one reader / remove it (never the active one, never mid-sale) |
 | GET/PUT | `/api/v1/providers/{id}/config` | Read / change its configuration |
 | GET | `/api/v1/providers/{id}/link` | Is the terminal reachable right now |
 | GET | `/api/v1/providers/{id}/functions[/{fn}]` | Operation catalogue / one operation |
@@ -301,7 +322,13 @@ an existing library. The body is `{ "type", "timestamp", "data" }`:
 Every event carries `data.device`: the installation's id and its **posture** —
 whether a password is set, whether the console is unlocked right now, and
 `securityDigest`, a fingerprint of the settings a payment depends on (API
-address, CORS, the active terminal and its configuration). The CORS part is the
+address, CORS, the active reader and its configuration), and `instanceDigests`,
+each reader's own fingerprint by name. A reader's fingerprint covers nothing of
+any other reader, so adding, changing or removing the shop's own reader never
+moves the fingerprint of the one a receiver accepted; and an install upgraded
+from 1.2 keeps its fingerprint exactly. A receiver that accepted a reader by
+name rather than as the active one watches `instanceDigests[<that name>]` in
+every event, as it does in receipts. The CORS part is the
 saved `corsAllowedOrigins` list; the console's own origins (`tauri://localhost`,
 `http://tauri.localhost`) are always allowed on top of it and are not part of
 the fingerprint. A receiver that
@@ -321,15 +348,18 @@ sudo posd admin receipt-key set [--kid <id>]     # prints the key once; again = 
 sudo posd admin receipt-key clear
 ```
 
-With a key set, every successful `invoke` on the **active** terminal gains
-`attestation`: a JWS (HS256, header `kid`) whose claims are the request's and the
-reply's fields, the device posture taken **before** the operation started,
-`postureChanged` (whether it differed when the operation ended), `iat` and a
-unique `jti`. Calls to any other provider — the built-in sandbox included — are
-never signed. Verify the token with any JWT library and trust its claims rather
+With a key set, every successful `invoke` on the **active** reader — and on any
+other reader that drives a real terminal — gains `attestation`: a JWS (HS256,
+header `kid`) whose claims are the request's and the reply's fields, the reader
+(`provider`, its name, and `providerKind`), the device posture taken **before**
+the operation started, `postureChanged` (whether it differed when the operation
+ended), `iat` and a unique `jti`. A sandbox reader is signed only while it is
+the active one. Verify the token with any JWT library and trust its claims rather
 than the JSON around it; a receiver should also want `postureChanged: false`,
-`provider` equal to `posture.activeProvider`, and should store `jti` against its
-own order so one receipt pays for one sale.
+`provider` to be the reader it accepted (`posture.activeProvider` when it calls
+the active one) and `posture.instanceDigests[provider]` to equal the fingerprint
+it recorded for that reader, and should store `jti` against its own order so one
+receipt pays for one sale.
 
 **What this proves, and what it cannot.** Both live in the administrator file,
 so an operator who cannot change the password cannot remove them. But the

@@ -246,7 +246,7 @@
             <li>Verify the <code class="font-mono">attestation</code> with any JWT library (HS256, the key you were given; match <code class="font-mono">kid</code>).</li>
             <li>Trust the token's claims, not the JSON around it.</li>
             <li>Want <code class="font-mono">postureChanged: false</code> — the machine's setup did not move during the sale.</li>
-            <li>Want <code class="font-mono">provider</code> equal to <code class="font-mono">posture.activeProvider</code>.</li>
+            <li>Want <code class="font-mono">provider</code> to be the reader you accepted (<code class="font-mono">posture.activeProvider</code> when you call the active one), and <code class="font-mono">posture.instanceDigests[provider]</code> to equal the fingerprint you recorded for it.</li>
             <li>Store <code class="font-mono">jti</code> against your own order, so one receipt pays for one sale.</li>
           </ol>
         </details>
