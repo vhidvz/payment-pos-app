@@ -152,13 +152,19 @@ The sidebar shows a live terminal light. Green means it is answering.
 
 A PC may drive several terminals at once — two SSP1126s included, say one an online shop handed
 over for its orders and the shop's own at the counter. **Providers → Add a reader**: pick its
-kind and a name (`a-z`, `0-9`, `-`, up to 32 characters; `active` is reserved), then set its
+kind and a name (`a-z`, `0-9`, `-`, up to 32 characters; `active` is reserved, and a kind's
+own name — `saman-ssp1126`, `sandbox` — is only ever a reader of that kind), then set its
 address on its page. Each reader answers at its own name —
 `/api/v1/providers/counter/functions/purchase/invoke` — and keeps its own connection, so two
-sales run side by side; `/api/v1/providers/active/…` still means the active reader. A reader is
-removed only when it is neither the active one nor in the middle of a sale. Settings from 1.2
-become one reader per kind, named after it (`saman-ssp1126`, `sandbox`), so every URL a caller
-used still answers.
+sales run side by side; `/api/v1/providers/active/…` still means the active reader. Two readers
+never point at one terminal (the same IP and port, or the same serial port). A reader is
+removed only when it is neither the active one nor in the middle of a sale. Any other name says
+nothing of what the reader drives: read its `kind` (and a receipt's `providerKind`).
+
+Settings from 1.2 become one reader per kind, named after it, so every URL a caller used still
+answers. The file keeps 1.2's `providers.configs` beside the readers, so a rollback to 1.2 still
+finds its terminal; a 1.2-shaped `PUT /api/v1/settings` changes those readers' settings and
+never removes another reader.
 
 ## API
 
@@ -318,7 +324,9 @@ address, CORS, the active reader and its configuration), and `instanceDigests`,
 each reader's own fingerprint by name. A reader's fingerprint covers nothing of
 any other reader, so adding, changing or removing the shop's own reader never
 moves the fingerprint of the one a receiver accepted; and an install upgraded
-from 1.2 keeps its fingerprint exactly. The CORS part is the
+from 1.2 keeps its fingerprint exactly. A receiver that accepted a reader by
+name rather than as the active one watches `instanceDigests[<that name>]` in
+every event, as it does in receipts. The CORS part is the
 saved `corsAllowedOrigins` list; the console's own origins (`tauri://localhost`,
 `http://tauri.localhost`) are always allowed on top of it and are not part of
 the fingerprint. A receiver that

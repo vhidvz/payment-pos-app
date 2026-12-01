@@ -161,6 +161,8 @@ export interface SystemInfo {
   migrations: MigrationRecord[]
   /** The "updated" notice not yet acknowledged. */
   notice: NoticeView | null
+  /** Every kind a reader can be added as, whatever readers exist now. */
+  readerKinds: { kind: string; name: string }[]
 }
 
 /** A webhook subscription as the API shows it: the URL cut to scheme and host, no secret. */

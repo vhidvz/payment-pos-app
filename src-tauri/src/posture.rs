@@ -176,6 +176,21 @@ pub struct Posture {
     pub instance_digests: BTreeMap<String, String>,
 }
 
+impl Posture {
+    /// Whether nothing that one reader's receipt vouches for moved between two readings: the
+    /// lock, and that reader's own fingerprint — and the device fingerprint too while it is the
+    /// active reader. Another reader added, changed or removed meanwhile is not a change for
+    /// this one (Q-1), so the shop editing its own reader never marks a sale on another.
+    pub fn same_for(&self, other: &Posture, reader: &str) -> bool {
+        self.password_set == other.password_set
+            && self.unlocked == other.unlocked
+            && self.auto_lock_minutes == other.auto_lock_minutes
+            && self.instance_digests.get(reader) == other.instance_digests.get(reader)
+            && (self.active_provider != reader
+                || (other.active_provider == reader && self.security_digest == other.security_digest))
+    }
+}
+
 pub fn posture(auth: &AuthState, settings: &Settings) -> Posture {
     let admin = auth.admin();
     Posture {
@@ -256,17 +271,49 @@ mod tests {
     /// or every receiver that recorded it would revoke the device on upgrade.
     #[test]
     fn a_migrated_install_keeps_its_1_2_digest() {
-        let mut s = settings();
-        s.providers.active = "saman-ssp1126".into();
-        s.providers.set_config("saman-ssp1126", json!({ "transport": "tcp", "host": "192.168.1.198", "port": 1197 }));
-        let mut origins = s.server.cors_allowed_origins.clone();
-        origins.sort();
+        // Through the real migration: a 1.2 file on disk, loaded by the store.
+        let d = std::env::temp_dir().join(format!("ledger-posture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.json");
+        std::fs::write(&p, r#"{ "schemaVersion": 1,
+            "server": { "host": "127.0.0.1", "port": 4373, "corsAllowedOrigins": ["https://landau.ir", "http://a.test"], "corsAllowAll": false },
+            "providers": { "active": "saman-ssp1126", "configs": {
+              "saman-ssp1126": { "transport": "tcp", "host": "192.168.1.198", "port": 1197 },
+              "sandbox": { "failRate": 0 } } } }"#).unwrap();
+        let s = crate::settings::SettingsStore::at(p).get();
+        // 1.2's view, written out literally.
         let v1 = json!({
-            "server": { "host": s.server.host, "port": s.server.port, "corsAllowAll": false, "corsAllowedOrigins": origins },
+            "server": { "host": "127.0.0.1", "port": 4373, "corsAllowAll": false, "corsAllowedOrigins": ["http://a.test", "https://landau.ir"] },
             "provider": { "active": "saman-ssp1126", "config": { "transport": "tcp", "host": "192.168.1.198", "port": 1197 } },
         });
         let want = format!("sha256:{}", hex(&Sha256::digest(canonical_json(&v1).as_bytes())));
         assert_eq!(security_digest(&s), want);
+    }
+
+    /// Review L-4 / Q-1: the shop editing its own reader during a sale on Landau's reader must
+    /// not mark Landau's receipt as taken on a moved device.
+    #[test]
+    fn a_change_to_another_reader_is_not_a_change_for_this_one() {
+        let posture_of = |s: &Settings| Posture {
+            password_set: true,
+            unlocked: false,
+            auto_lock_minutes: 15,
+            security_digest: security_digest(s),
+            active_provider: s.providers.active.clone(),
+            instance_digests: instance_digests(s),
+        };
+        let base = settings();
+        let mut other = settings();
+        add(&mut other, "counter", "saman-ssp1126", json!({ "host": "192.168.1.50" }));
+        let mut own = settings();
+        own.providers.set_config("sandbox", json!({ "failRate": 1 }));
+        let mut locked_open = posture_of(&base);
+        locked_open.unlocked = true;
+
+        assert!(posture_of(&base).same_for(&posture_of(&other), "sandbox"), "another reader added");
+        assert!(!posture_of(&base).same_for(&posture_of(&own), "sandbox"), "its own config changed");
+        assert!(!posture_of(&base).same_for(&locked_open, "sandbox"), "the lock opened");
+        assert!(!posture_of(&base).same_for(&posture_of(&other), "counter"), "a reader that appeared mid-sale");
     }
 
     /// Q-1: the shop adding, changing or removing its own reader never moves the fingerprint

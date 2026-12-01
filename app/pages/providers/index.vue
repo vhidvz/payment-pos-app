@@ -114,12 +114,8 @@ const removing = ref<string | null>(null)
 const adding = ref(false)
 const draft = reactive({ id: '', kind: 'saman-ssp1126' })
 
-/** One entry per kind on offer, named as its readers describe it. */
-const kinds = computed(() => {
-  const seen = new Map<string, string>()
-  for (const p of providers.value) if (!seen.has(p.kind)) seen.set(p.kind, p.name)
-  return [...seen].map(([kind, name]) => ({ kind, name }))
-})
+/** Every kind this build drives — from the API, so removing the last Saman reader never hides the kind. */
+const kinds = ref<{ kind: string; name: string }[]>([])
 
 const nameProblem = computed(() => {
   const id = draft.id
@@ -132,7 +128,9 @@ const nameProblem = computed(() => {
 
 async function refresh() {
   try {
-    providers.value = await api.providers()
+    const [list, sys] = await Promise.all([api.providers(), api.system()])
+    providers.value = list
+    kinds.value = sys.readerKinds
     if (!kinds.value.some((k) => k.kind === draft.kind) && kinds.value[0]) draft.kind = kinds.value[0].kind
   } catch (e) {
     toast('error', e instanceof Error ? e.message : 'Failed to load providers')

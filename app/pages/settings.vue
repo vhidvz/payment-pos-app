@@ -343,7 +343,13 @@ async function save() {
   if (!model.value) return
   saving.value = true
   try {
-    const res = await api.saveSettings(model.value)
+    // This page changes only which reader is active. The readers themselves are read fresh, so
+    // one added or removed on Providers since this page opened is neither dropped nor revived.
+    const fresh = await api.settings()
+    const res = await api.saveSettings({
+      ...model.value,
+      providers: { ...fresh.providers, active: model.value.providers.active },
+    })
     model.value = res.settings
     if (res.serverRestarting) {
       toast('info', 'Settings saved — server is rebinding to the new address')

@@ -226,6 +226,30 @@ pub trait Provider: Send + Sync {
 
 // ----------------------------------------------------------------- registry
 
+/// The physical terminal a reader's configuration points at — `tcp:<host>:<port>` or
+/// `serial:<path>`, lower-cased (Windows port names ignore case) — or `None` when it points at
+/// none: a simulator, a reader not configured yet, or a configuration its kind would refuse.
+/// Two readers never share one: the shop's counter reader set by mistake to Landau's terminal
+/// would charge counter sales there.
+pub fn endpoint_of(kind: &str, config: &Value) -> Option<String> {
+    if kind != saman::PROVIDER_ID || config.is_null() {
+        return None;
+    }
+    let c: saman::client::SamanConfig = serde_json::from_value(config.clone()).ok()?;
+    match c.transport.as_str() {
+        "serial" => Some(format!("serial:{}", c.path.trim().to_lowercase())),
+        _ => Some(format!("tcp:{}:{}", c.host.trim().to_lowercase(), c.port)),
+    }
+}
+
+/// Every kind this build drives, with the name its readers show — what a reader can be added as.
+pub fn kinds() -> Vec<(&'static str, String)> {
+    KINDS
+        .iter()
+        .filter_map(|k| build("probe", k, Value::Null).map(|p| (*k, p.metadata().name)))
+        .collect()
+}
+
 /// A reader of `kind` under the name `id`, or `None` for a kind this build does not drive.
 pub fn build(id: &str, kind: &str, config: Value) -> Option<Arc<dyn Provider>> {
     match kind {

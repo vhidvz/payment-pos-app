@@ -632,22 +632,33 @@ mod tests {
         );
     }
 
-    /// Reconfiguring or removing one reader leaves another's transaction running.
-    #[tokio::test]
+    /// Reconfiguring or removing one reader leaves another's transaction running. On a
+    /// multi-thread runtime, and only once the sale holds its reader (`busy`), so the change
+    /// really lands mid-sale (review L-3: the first version changed nothing in flight).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changing_one_reader_leaves_the_others_transaction_intact() {
         let (pa, pb) = (
             client::tests_support::spawn_fake_terminal(&[]).await,
             client::tests_support::spawn_fake_terminal(&[]).await,
         );
+        // A 300 ms reconnect gap on reader a: a second transaction waits it out while holding a.
         let registry = crate::providers::ProviderRegistry::new(vec![
-            std::sync::Arc::new(SamanProvider::with_id("landau", full_cfg(pa, 0))),
+            std::sync::Arc::new(SamanProvider::with_id("landau", full_cfg(pa, 300))),
             std::sync::Arc::new(SamanProvider::with_id("counter", full_cfg(pb, 0))),
         ]);
         let a = registry.get("landau").unwrap();
-        let sale = tokio::spawn(async move { a.invoke("connectionTest", json!({})).await });
+        a.invoke("connectionTest", json!({})).await.expect("the first sale");
+        let held = a.clone();
+        let sale = tokio::spawn(async move { held.invoke("connectionTest", json!({})).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !a.status().await.busy {
+            assert!(std::time::Instant::now() < deadline, "the sale never took its reader");
+            tokio::task::yield_now().await;
+        }
         let b = registry.get("counter").unwrap();
-        b.set_config(full_cfg(pb, 5)).await.expect("the other reader reconfigured");
+        b.set_config(full_cfg(pb, 5)).await.expect("the other reader reconfigured mid-sale");
         registry.remove("counter");
+        assert!(a.status().await.busy, "the change landed while the sale was still running");
         assert_eq!(sale.await.unwrap().expect("the sale finished")["ok"], true);
         assert!(registry.get("counter").is_none());
     }

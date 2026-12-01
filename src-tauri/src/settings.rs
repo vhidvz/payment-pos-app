@@ -241,6 +241,14 @@ pub fn validate(s: &Settings) -> Result<(), SettingsError> {
         if RESERVED_NAMES.contains(&i.id.as_str()) {
             return Err(SettingsError::Invalid(format!("reader name '{}' is reserved", i.id)));
         }
+        // A receiver reads `saman-ssp1126` as "a physical SSP1126" and `sandbox` as the simulator:
+        // a kind's name is only ever a reader of that kind.
+        if crate::providers::KINDS.contains(&i.id.as_str()) && i.kind != i.id {
+            return Err(SettingsError::Invalid(format!(
+                "reader name '{}' is reserved for a {} reader",
+                i.id, i.id
+            )));
+        }
         if !seen.insert(i.id.as_str()) {
             return Err(SettingsError::Invalid(format!("reader name '{}' is used more than once", i.id)));
         }
@@ -252,6 +260,17 @@ pub fn validate(s: &Settings) -> Result<(), SettingsError> {
                 crate::providers::KINDS.join(", ")
             )));
         }
+    }
+    let mut terminals: Vec<(String, &str)> = Vec::new();
+    for i in &s.providers.instances {
+        let Some(endpoint) = crate::providers::endpoint_of(&i.kind, &i.config) else { continue };
+        if let Some((_, first)) = terminals.iter().find(|(e, _)| *e == endpoint) {
+            return Err(SettingsError::Invalid(format!(
+                "reader '{}' points at the same terminal as reader '{}' ({endpoint}); one terminal is one reader",
+                i.id, first
+            )));
+        }
+        terminals.push((endpoint, i.id.as_str()));
     }
     if s.providers.instance(&s.providers.active).is_none() {
         return Err(SettingsError::Invalid(format!(
@@ -415,6 +434,18 @@ fn recovered(path: &std::path::Path, why: &str) -> (Settings, FileStatus, Option
 
 fn render(s: &Settings) -> Vec<u8> {
     let mut doc = serde_json::to_value(s).expect("settings serialize");
+    // For a rollback: 1.2 reads this file leniently as a newer one and knows only
+    // `providers.configs`. Every reader named after its kind is written there too, so a
+    // rolled-back 1.2 still finds its terminal's address — and computes the same fingerprint.
+    // This version never reads it back (`instances` is the truth).
+    let configs: serde_json::Map<String, Value> = s
+        .providers
+        .instances
+        .iter()
+        .filter(|i| i.id == i.kind)
+        .map(|i| (i.id.clone(), i.config.clone()))
+        .collect();
+    doc["providers"]["configs"] = Value::Object(configs);
     stamp(&mut doc, SETTINGS_SCHEMA).expect("settings serialize to an object");
     serde_json::to_vec_pretty(&doc).expect("settings serialize")
 }
@@ -568,6 +599,75 @@ mod tests {
             assert!(e.contains("a-z, 0-9 and -"), "{bad:?}: {e}");
         }
         assert!(validate(&with_instance(&"x".repeat(32), "sandbox")).is_ok());
+    }
+
+    /// Review H-2: a receiver reads the name `saman-ssp1126` as "a physical SSP1126"; a sandbox
+    /// may never carry it, nor a Saman the name `sandbox`.
+    #[test]
+    fn a_kinds_name_is_reserved_for_that_kind() {
+        for (id, kind) in [("saman-ssp1126", "sandbox"), ("sandbox", "saman-ssp1126")] {
+            let mut s = Settings::default();
+            s.providers.instances.retain(|i| i.id != id);
+            s.providers.instances.push(instance(id, kind, Value::Null));
+            if id == "sandbox" {
+                s.providers.active = "saman-ssp1126".into();
+            }
+            let e = validate(&s).unwrap_err().to_string();
+            assert!(e.contains(&format!("'{id}'")) && e.contains("reserved for"), "{e}");
+        }
+    }
+
+    fn saman(id: &str, config: Value) -> ProviderInstance {
+        instance(id, "saman-ssp1126", config)
+    }
+
+    /// Review M-5: the shop's counter reader set by mistake to Landau's terminal would charge
+    /// counter sales on Landau's terminal; one terminal is one reader.
+    #[test]
+    fn two_readers_on_one_terminal_are_refused() {
+        let tcp = |host: &str, port: u16| serde_json::json!({ "transport": "tcp", "host": host, "port": port });
+        let mut s = Settings::default();
+        s.providers.set_config("saman-ssp1126", tcp("192.168.1.40", 1197));
+        s.providers.instances.push(saman("counter", tcp("192.168.1.40", 1197)));
+        let e = validate(&s).unwrap_err().to_string();
+        assert!(e.contains("'counter'") && e.contains("'saman-ssp1126'") && e.contains("same terminal"), "{e}");
+
+        s.providers.set_config("counter", tcp("192.168.1.50", 1197));
+        assert!(validate(&s).is_ok(), "another address is another terminal");
+
+        let serial = |p: &str| serde_json::json!({ "transport": "serial", "path": p });
+        s.providers.set_config("saman-ssp1126", serial("COM3"));
+        s.providers.set_config("counter", serial("com3"));
+        assert!(validate(&s).is_err(), "Windows port names ignore case");
+
+        let mut fresh = Settings::default();
+        fresh.providers.instances.push(saman("counter", Value::Null));
+        assert!(validate(&fresh).is_ok(), "two readers not yet configured share nothing");
+    }
+
+    /// Review M-2: a rollback to 1.2 reads this file leniently; it must still find the
+    /// configuration of every reader named after its kind, or the active terminal goes dark.
+    #[test]
+    fn the_file_keeps_1_2s_configs_beside_the_readers() {
+        let d = dir();
+        let p = d.join("settings.json");
+        std::fs::write(&p, V1).unwrap();
+        let store = SettingsStore::at(p.clone());
+        store
+            .update(|s| s.providers.instances.push(saman("counter", serde_json::json!({ "host": "192.168.1.50" }))))
+            .unwrap();
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+
+        #[derive(serde::Deserialize)]
+        struct V12 {
+            active: String,
+            configs: serde_json::Map<String, Value>,
+        }
+        let old: V12 = serde_json::from_value(on_disk["providers"].clone()).unwrap();
+        assert_eq!(old.active, "saman-ssp1126");
+        assert_eq!(old.configs["saman-ssp1126"]["host"], "192.168.1.198");
+        assert!(old.configs.contains_key("sandbox") && !old.configs.contains_key("counter"));
+        assert_eq!(SettingsStore::at(p).get(), store.get(), "and this version reads it back unchanged");
     }
 
     /// `/api/v1/providers/active` would shadow a reader of that name.

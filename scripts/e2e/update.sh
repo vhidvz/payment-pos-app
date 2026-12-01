@@ -20,6 +20,10 @@
 # harness must never reach it. Stopping "the API" therefore means stopping that posd too.
 set -euo pipefail
 
+# The settings schema the NEW build writes: `SETTINGS_SCHEMA` in src-tauri/src/settings.rs
+# (2 since named readers). A NEW build older than that change wrote 1.
+SETTINGS_SCHEMA="${SETTINGS_SCHEMA:-2}"
+
 say() { printf '\n== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # json '<expr over v>' — evaluate a JS expression over stdin's JSON.
@@ -116,7 +120,7 @@ scenario_running_sale() {
   wait_version 1.0.1-test
   [ "$(key)" = 1.0.1-test ] || fail "menu entry names $(key)"
   [ -n "$(json 'v.gen' < "$XDG_DATA_HOME/ledger-pos/prev.json")" ] || fail "no rollback generation"
-  [ "$(cfg settings.json | json 'v.schemaVersion')" = 1 ] || fail "settings not migrated"
+  [ "$(cfg settings.json | json 'v.schemaVersion')" = "$SETTINGS_SCHEMA" ] || fail "settings not migrated"
   [ -e "$XDG_CONFIG_HOME/ledger-pos/settings.json.v0.bak" ] || fail "no settings backup"
   # 1.0.0's own first start migrated the pre-1.0 settings and left a notice from "before 1.0";
   # unacknowledged, it keeps that earliest `from` (spec §4) and now runs to 1.0.1-test.
@@ -145,7 +149,7 @@ scenario_legacy() {
   kill -TERM "$(port_pid)"
   wait "$upd" || fail "update failed: $(cat "$ROOT/a-update.log")"
   wait_version 1.0.1-test
-  [ "$(cfg settings.json | json 'v.schemaVersion')" = 1 ] || fail "settings not migrated"
+  [ "$(cfg settings.json | json 'v.schemaVersion')" = "$SETTINGS_SCHEMA" ] || fail "settings not migrated"
   [ -e "$XDG_CONFIG_HOME/ledger-pos/settings.json.v0.bak" ] || fail "no settings backup"
   [ "$(cfg state.json | json 'v.app.pendingNotice.from === null')" = true ] || fail "notice: $(cfg state.json)"
   stop_installed
