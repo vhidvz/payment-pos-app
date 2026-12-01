@@ -17,9 +17,57 @@ use crate::migrate::{
     FileStatus, Loaded, MigrateLock, MigrationRecord, Outcome, Step,
 };
 
-pub const SETTINGS_SCHEMA: u32 = 1;
+pub const SETTINGS_SCHEMA: u32 = 2;
 /// 0 → 1: 0.1.0's file, unchanged in shape; only the version is stamped.
-pub const SETTINGS_STEPS: &[Step] = &[Step { to: 1, apply: crate::migrate::noop }];
+/// 1 → 2: one configuration per terminal kind becomes one named reader per kind.
+pub const SETTINGS_STEPS: &[Step] = &[
+    Step { to: 1, apply: crate::migrate::noop },
+    Step { to: 2, apply: configs_to_instances },
+];
+
+/// Reader names a route already uses: `/api/v1/providers/active` would shadow a reader so named.
+pub const RESERVED_NAMES: &[&str] = &["active"];
+
+/// 1 → 2. Every kind this build drives becomes a reader **named after its kind**, so every URL a
+/// 1.2 caller used still answers — `/providers/saman-ssp1126/…` as much as `/providers/active/…`.
+/// Both built-in readers are created whether or not 1.2 had a configuration for them, because
+/// both answered at their URL on every 1.2 install. A configuration of a kind this build no
+/// longer knows is dropped here; the backup the migration writes still holds it.
+fn configs_to_instances(doc: &mut Value) -> Result<(), String> {
+    let root = doc.as_object_mut().ok_or("settings is not a JSON object")?;
+    let providers = root
+        .entry("providers")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let providers = providers.as_object_mut().ok_or("providers is not a JSON object")?;
+    if providers.contains_key("instances") {
+        return Ok(());
+    }
+    let configs = match providers.remove("configs") {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    let instances = crate::providers::KINDS
+        .iter()
+        .map(|k| {
+            serde_json::json!({ "id": k, "kind": k, "config": configs.get(*k).cloned().unwrap_or(Value::Null) })
+        })
+        .collect();
+    providers.insert("instances".into(), Value::Array(instances));
+    Ok(())
+}
+
+/// A settings body in 1.2's shape (`providers.configs`, no `instances`) — from an older console or
+/// a script — converted as the file would be, rather than read as "no readers" and reset.
+pub fn upgrade_body(doc: &mut Value) -> Result<(), String> {
+    let old = doc
+        .get("providers")
+        .is_some_and(|p| p.get("configs").is_some() && p.get("instances").is_none());
+    if old {
+        configs_to_instances(doc)
+    } else {
+        Ok(())
+    }
+}
 
 pub const DEFAULT_PORT: u16 = 4373;
 pub const APP_DIR_NAME: &str = "ledger-pos";
@@ -93,22 +141,65 @@ impl Default for AppBehaviorSettings {
     }
 }
 
-/// Provider selection + per-provider configuration blobs.
+/// One card reader: the name callers use, the kind of terminal it drives, and its settings.
+/// A PC may hold several of one kind — a repair shop's two Saman readers, say.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstance {
+    /// `a-z`, `0-9` and `-`, 1–32 characters, unique: the `{id}` of `/api/v1/providers/{id}/…`.
+    pub id: String,
+    /// The terminal kind (`saman-ssp1126`, `sandbox`), fixed when the reader is added.
+    pub kind: String,
+    /// That kind's configuration object (see the reader's `configSchema`).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub config: Value,
+}
+
+/// The readers, and which one `/api/v1/providers/active` means.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProvidersSettings {
-    /// The provider used by default (`/api/v1/providers/active` routes).
+    /// The reader used by default (`/api/v1/providers/active` routes).
     pub active: String,
-    /// Provider id -> provider-specific configuration object.
-    #[schema(value_type = Object)]
-    pub configs: serde_json::Map<String, Value>,
+    pub instances: Vec<ProviderInstance>,
+}
+
+impl ProvidersSettings {
+    pub fn instance(&self, id: &str) -> Option<&ProviderInstance> {
+        self.instances.iter().find(|i| i.id == id)
+    }
+
+    /// The reader's configuration, `null` when it has none or does not exist.
+    pub fn config_of(&self, id: &str) -> Value {
+        self.instance(id).map(|i| i.config.clone()).unwrap_or(Value::Null)
+    }
+
+    /// Replace one reader's configuration; false when there is no such reader.
+    pub fn set_config(&mut self, id: &str, config: Value) -> bool {
+        match self.instances.iter_mut().find(|i| i.id == id) {
+            Some(i) => {
+                i.config = config;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A fresh install: one reader of each kind, named after it.
+fn d_instances() -> Vec<ProviderInstance> {
+    crate::providers::KINDS
+        .iter()
+        .map(|k| ProviderInstance { id: (*k).into(), kind: (*k).into(), config: Value::Null })
+        .collect()
 }
 
 impl Default for ProvidersSettings {
     fn default() -> Self {
         Self {
             active: d_active_provider(),
-            configs: serde_json::Map::new(),
+            instances: d_instances(),
         }
     }
 }
@@ -139,10 +230,42 @@ pub fn validate(s: &Settings) -> Result<(), SettingsError> {
     if s.server.host.trim().is_empty() {
         return Err(SettingsError::Invalid("server.host must not be empty".into()));
     }
-    if s.providers.active.trim().is_empty() {
-        return Err(SettingsError::Invalid("providers.active must not be empty".into()));
+    let mut seen = std::collections::HashSet::new();
+    for i in &s.providers.instances {
+        if !valid_name(&i.id) {
+            return Err(SettingsError::Invalid(format!(
+                "reader name '{}' must be 1-32 characters of a-z, 0-9 and -",
+                i.id
+            )));
+        }
+        if RESERVED_NAMES.contains(&i.id.as_str()) {
+            return Err(SettingsError::Invalid(format!("reader name '{}' is reserved", i.id)));
+        }
+        if !seen.insert(i.id.as_str()) {
+            return Err(SettingsError::Invalid(format!("reader name '{}' is used more than once", i.id)));
+        }
+        if !crate::providers::KINDS.contains(&i.kind.as_str()) {
+            return Err(SettingsError::Invalid(format!(
+                "reader '{}' has unknown kind '{}' (known: {})",
+                i.id,
+                i.kind,
+                crate::providers::KINDS.join(", ")
+            )));
+        }
+    }
+    if s.providers.instance(&s.providers.active).is_none() {
+        return Err(SettingsError::Invalid(format!(
+            "providers.active '{}' is not a reader: make another reader active before removing it",
+            s.providers.active
+        )));
     }
     Ok(())
+}
+
+/// `a-z`, `0-9` and `-`, 1–32 characters: safe in a URL path, a file name and a log line.
+pub fn valid_name(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 pub fn settings_path() -> PathBuf {
@@ -159,6 +282,8 @@ pub fn peek(path: &std::path::Path) -> Settings {
     let Ok(raw) = std::fs::read(path) else { return Settings::default() };
     let Ok(mut doc) = serde_json::from_slice::<Value>(&raw) else { return Settings::default() };
     crate::migrate::strip(&mut doc);
+    // In memory only: a 1.2 file read before `posd` migrates it shows the same readers.
+    let _ = upgrade_body(&mut doc);
     serde_json::from_value(doc).unwrap_or_default()
 }
 
@@ -334,14 +459,163 @@ mod tests {
         assert_eq!(s.server.port, 4999);
         assert!(s.app.start_at_boot);
         assert_eq!(s.providers.active, "saman-ssp1126");
-        assert_eq!(s.providers.configs["saman-ssp1126"]["host"], "192.168.1.198");
+        assert_eq!(s.providers.config_of("saman-ssp1126")["host"], "192.168.1.198");
 
         let on_disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(on_disk[SCHEMA_KEY], SETTINGS_SCHEMA);
         assert_eq!(std::fs::read_to_string(d.join("settings.json.v0.bak")).unwrap(), V0);
         let m = store.migrations();
-        assert_eq!((m.len(), m[0].from, m[0].to), (1, 0, 1));
+        assert_eq!((m.len(), m[0].from, m[0].to), (1, 0, SETTINGS_SCHEMA));
         assert_eq!(store.status(), FileStatus::Ok);
+    }
+
+    /// 1.2's file: one configuration per provider kind.
+    const V1: &str = r#"{
+      "schemaVersion": 1,
+      "server": { "host": "127.0.0.1", "port": 4373, "corsAllowedOrigins": ["https://landau.ir"], "corsAllowAll": false },
+      "app": { "minimizeToTrayOnClose": true, "startAtBoot": false, "startMinimized": false, "installPromptDismissed": false },
+      "providers": { "active": "saman-ssp1126", "configs": {
+        "saman-ssp1126": { "transport": "tcp", "host": "192.168.1.198", "port": 1197 },
+        "sandbox": { "failRate": 0 },
+        "retired-kind": { "x": 1 }
+      } }
+    }"#;
+
+    fn instance(id: &str, kind: &str, config: Value) -> ProviderInstance {
+        ProviderInstance { id: id.into(), kind: kind.into(), config }
+    }
+
+    /// Every reader of a 1.2 install becomes an instance named after its kind, so every
+    /// URL a caller used (`/providers/saman-ssp1126/…`, `/providers/active/…`) still answers.
+    #[test]
+    fn a_v1_file_becomes_instances_named_after_their_kinds() {
+        let d = dir();
+        let p = d.join("settings.json");
+        std::fs::write(&p, V1).unwrap();
+
+        let store = SettingsStore::at(p.clone());
+        let s = store.get();
+        assert_eq!(s.providers.active, "saman-ssp1126");
+        assert_eq!(
+            s.providers.instances,
+            vec![
+                instance("saman-ssp1126", "saman-ssp1126", serde_json::json!({ "transport": "tcp", "host": "192.168.1.198", "port": 1197 })),
+                instance("sandbox", "sandbox", serde_json::json!({ "failRate": 0 })),
+            ],
+            "the retired kind is dropped, both built-in readers kept"
+        );
+        assert_eq!(std::fs::read_to_string(d.join("settings.json.v1.bak")).unwrap(), V1, "the backup keeps everything");
+        let m = store.migrations();
+        assert_eq!((m[0].from, m[0].to), (1, 2));
+    }
+
+    /// A reader never configured in 1.2 still answered at its URL; it does after the migration.
+    #[test]
+    fn a_v1_file_with_no_configs_keeps_both_built_in_readers() {
+        let d = dir();
+        let p = d.join("settings.json");
+        std::fs::write(&p, r#"{ "schemaVersion": 1, "providers": { "active": "sandbox" } }"#).unwrap();
+        let s = SettingsStore::at(p).get();
+        let ids: Vec<&str> = s.providers.instances.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["saman-ssp1126", "sandbox"]);
+        assert_eq!(s.providers.config_of("saman-ssp1126"), Value::Null);
+    }
+
+    /// Migrate, save, load again: the same settings, nothing migrated twice.
+    #[test]
+    fn a_migrated_file_round_trips() {
+        let d = dir();
+        let p = d.join("settings.json");
+        std::fs::write(&p, V1).unwrap();
+        let first = SettingsStore::at(p.clone());
+        let saved = first.update(|s| s.server.port = 4374).unwrap();
+        let again = SettingsStore::at(p);
+        assert_eq!(again.get(), saved);
+        assert!(again.migrations().is_empty());
+    }
+
+    /// A fresh install has both built-in readers, the sandbox active.
+    #[test]
+    fn the_defaults_hold_both_built_in_readers() {
+        let s = Settings::default();
+        assert_eq!(s.providers.active, "sandbox");
+        let ids: Vec<&str> = s.providers.instances.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["saman-ssp1126", "sandbox"]);
+        assert!(validate(&s).is_ok());
+    }
+
+    fn with_instance(id: &str, kind: &str) -> Settings {
+        let mut s = Settings::default();
+        s.providers.instances.push(instance(id, kind, Value::Null));
+        s
+    }
+
+    #[test]
+    fn a_second_reader_of_one_kind_is_valid() {
+        assert!(validate(&with_instance("counter", "saman-ssp1126")).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_name_is_refused() {
+        let e = validate(&with_instance("sandbox", "sandbox")).unwrap_err().to_string();
+        assert!(e.contains("'sandbox'") && e.contains("more than once"), "{e}");
+    }
+
+    #[test]
+    fn a_bad_name_is_refused() {
+        for bad in ["", "Counter", "counter reader", "کانتر", "a_b", &"x".repeat(33)] {
+            let e = validate(&with_instance(bad, "sandbox")).unwrap_err().to_string();
+            assert!(e.contains("a-z, 0-9 and -"), "{bad:?}: {e}");
+        }
+        assert!(validate(&with_instance(&"x".repeat(32), "sandbox")).is_ok());
+    }
+
+    /// `/api/v1/providers/active` would shadow a reader of that name.
+    #[test]
+    fn the_name_active_is_reserved() {
+        let e = validate(&with_instance("active", "sandbox")).unwrap_err().to_string();
+        assert!(e.contains("reserved"), "{e}");
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let e = validate(&with_instance("counter", "ingenico")).unwrap_err().to_string();
+        assert!(e.contains("'ingenico'"), "{e}");
+    }
+
+    #[test]
+    fn removing_the_active_reader_is_refused_naming_it() {
+        let mut s = Settings::default();
+        s.providers.instances.retain(|i| i.id != "sandbox");
+        let e = validate(&s).unwrap_err().to_string();
+        assert!(e.contains("'sandbox'") && e.contains("active"), "{e}");
+    }
+
+    /// An older console or script PUTs `providers.configs`; it must not reset the readers.
+    #[test]
+    fn an_old_shaped_body_is_converted_not_reset() {
+        let mut body: Value = serde_json::from_str(V1).unwrap();
+        crate::migrate::strip(&mut body);
+        upgrade_body(&mut body).unwrap();
+        let s: Settings = serde_json::from_value(body).unwrap();
+        assert_eq!(s.providers.config_of("saman-ssp1126")["port"], 1197);
+
+        // A current body passes through untouched.
+        let current = serde_json::to_value(with_instance("counter", "saman-ssp1126")).unwrap();
+        let mut same = current.clone();
+        upgrade_body(&mut same).unwrap();
+        assert_eq!(same, current);
+    }
+
+    /// The console reads a 1.2 file before `posd` migrates it: it sees the same readers.
+    #[test]
+    fn peek_reads_a_v1_file_as_instances() {
+        let d = dir();
+        let p = d.join("settings.json");
+        std::fs::write(&p, V1).unwrap();
+        let s = peek(&p);
+        assert_eq!(s.providers.config_of("saman-ssp1126")["host"], "192.168.1.198");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), V1, "still not written");
     }
 
     /// A crash after the backup but before the write: the next start migrates again and

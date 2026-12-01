@@ -299,48 +299,122 @@ async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
 async fn put_settings(
     State(state): State<AppState>,
     _: Unlocked,
-    Json(body): Json<Settings>,
+    Json(raw): Json<Value>,
 ) -> Result<Json<SettingsUpdateResponse>, ApiFailure> {
-    // Before any provider sees the new config, so the live provider and the file can
+    let body = settings_body(raw)?;
+    let _edit = state.registry.edit().await;
+    // Before any reader sees the new config, so the live readers and the file can
     // never diverge when the file is read-only.
     state.settings.ensure_writable().map_err(settings_failure)?;
-    if state.registry.get(&body.providers.active).is_none() {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "unknown_provider",
-            format!("providers.active '{}' is not an installed provider", body.providers.active),
-        ));
-    }
-    // Apply any changed provider configs to the live providers BEFORE persisting,
-    // so the file and the runtime can't diverge (and invalid configs are rejected).
-    for (id, cfg) in &body.providers.configs {
-        let Some(p) = state.registry.get(id) else {
-            return Err(fail(
-                StatusCode::BAD_REQUEST,
-                "unknown_provider",
-                format!("providers.configs contains unknown provider '{id}'"),
-            ));
-        };
-        if p.get_config().await != *cfg {
-            p.set_config(cfg.clone()).await.map_err(|e| {
-                let f = provider_error(e);
-                ApiFailure(f.0, ApiError {
-                    code: f.1.code,
-                    error: format!("provider '{id}': {}", f.1.error),
-                })
-            })?;
-        }
-    }
+    crate::settings::validate(&body).map_err(settings_failure)?;
+    let readers = plan_readers(&state, &body.providers.instances).await?;
     let before = state.settings.get();
     let next = state
         .settings
         .update(|s| *s = body)
         .map_err(settings_failure)?;
+    readers.apply(&state);
     let server_restarting = before.server != next.server;
     Ok(Json(SettingsUpdateResponse {
         settings: next,
         server_restarting,
     }))
+}
+
+/// A settings body, converted from 1.2's shape (`providers.configs`) when it is one — an
+/// older console or script would otherwise reset every reader to "none configured".
+fn settings_body(mut raw: Value) -> Result<Settings, ApiFailure> {
+    crate::settings::upgrade_body(&mut raw)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, "invalid_settings", format!("invalid settings: {e}")))?;
+    serde_json::from_value(raw)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, "invalid_settings", format!("invalid settings: {e}")))
+}
+
+fn reader_failure(id: &str, e: ProviderError) -> ApiFailure {
+    let f = provider_error(e);
+    ApiFailure(f.0, ApiError { code: f.1.code, error: format!("provider '{id}': {}", f.1.error) })
+}
+
+/// What a settings write does to the live readers once the file is saved.
+struct ReaderChanges {
+    add: Vec<std::sync::Arc<dyn Provider>>,
+    remove: Vec<String>,
+}
+
+impl ReaderChanges {
+    fn apply(self, state: &AppState) {
+        for id in &self.remove {
+            state.registry.remove(id);
+        }
+        for reader in self.add {
+            if let Err(e) = state.registry.insert(reader) {
+                tracing::error!("settings saved but a reader was not added: {e}");
+            }
+        }
+    }
+}
+
+/// Check every reader a settings document names against the live ones, before anything is
+/// saved: new readers are built and configured off to the side, a reader may not change its
+/// kind, a reader in a transaction may not be removed, and only then are changed
+/// configurations applied to live readers. A `null` configuration leaves a reader as it is,
+/// as a reader with no entry did in 1.2.
+async fn plan_readers(
+    state: &AppState,
+    wanted: &[crate::settings::ProviderInstance],
+) -> Result<ReaderChanges, ApiFailure> {
+    let mut add = Vec::new();
+    let mut changed = Vec::new();
+    for inst in wanted {
+        match state.registry.get(&inst.id) {
+            Some(live) if live.kind() != inst.kind => {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "kind_fixed",
+                    format!(
+                        "reader '{}' is a {}; a reader's kind cannot change — remove it and add a new one",
+                        inst.id,
+                        live.kind()
+                    ),
+                ))
+            }
+            Some(live) => {
+                if !inst.config.is_null() && live.get_config().await != inst.config {
+                    changed.push((live, inst));
+                }
+            }
+            None => {
+                let reader = crate::providers::build(&inst.id, &inst.kind, Value::Null).ok_or_else(|| {
+                    fail(StatusCode::BAD_REQUEST, "invalid_settings", format!("unknown kind '{}'", inst.kind))
+                })?;
+                if !inst.config.is_null() {
+                    reader.set_config(inst.config.clone()).await.map_err(|e| reader_failure(&inst.id, e))?;
+                }
+                add.push(reader);
+            }
+        }
+    }
+    let mut remove = Vec::new();
+    for live in state.registry.all() {
+        if wanted.iter().all(|i| i.id != live.id()) {
+            if live.status().await.busy {
+                return Err(busy_reader(live.id()));
+            }
+            remove.push(live.id().to_string());
+        }
+    }
+    for (live, inst) in changed {
+        live.set_config(inst.config.clone()).await.map_err(|e| reader_failure(&inst.id, e))?;
+    }
+    Ok(ReaderChanges { add, remove })
+}
+
+fn busy_reader(id: &str) -> ApiFailure {
+    fail(
+        StatusCode::CONFLICT,
+        "busy",
+        format!("reader '{id}' is in the middle of a transaction; remove it when it has finished"),
+    )
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/status", tag = "security",
@@ -433,7 +507,7 @@ async fn provider_summary(state: &AppState, p: &std::sync::Arc<dyn Provider>) ->
 async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderSummary>> {
     let mut out = Vec::new();
     for p in state.registry.all() {
-        out.push(provider_summary(&state, p).await);
+        out.push(provider_summary(&state, &p).await);
     }
     Json(out)
 }
@@ -475,12 +549,105 @@ async fn set_active_provider(
     _: Unlocked,
     Json(body): Json<SetActiveRequest>,
 ) -> Result<Json<ProviderDetail>, ApiFailure> {
+    let _edit = state.registry.edit().await;
     let p = provider_or_404(&state, &body.id)?;
     state
         .settings
         .update(|s| s.providers.active = body.id.clone())
         .map_err(settings_failure)?;
     Ok(Json(provider_detail_of(&state, p).await))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NewReader {
+    /// The reader's name: `a-z`, `0-9` and `-`, 1–32 characters, unique, not `active`.
+    pub id: String,
+    /// Its terminal kind — a `metadata.kind` that `GET /api/v1/providers` reports
+    /// (`saman-ssp1126`, `sandbox`). Fixed for the reader's life.
+    pub kind: String,
+    /// Its configuration (the kind's `configSchema`); omit for the kind's defaults.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub config: Value,
+}
+
+#[utoipa::path(post, path = "/api/v1/providers", tag = "providers",
+    request_body = NewReader,
+    responses(
+        (status = 201, description = "Reader added; it answers at /api/v1/providers/{id}", body = ProviderDetail),
+        (status = 400, description = "Bad or reserved name, unknown kind, or invalid configuration", body = ApiError),
+        (status = 401, description = "This application is locked", body = ApiError),
+        (status = 409, description = "The name is taken, or the settings file belongs to a newer version", body = ApiError)))]
+async fn create_provider(
+    State(state): State<AppState>,
+    _: Unlocked,
+    Json(body): Json<NewReader>,
+) -> Result<(StatusCode, Json<ProviderDetail>), ApiFailure> {
+    let _edit = state.registry.edit().await;
+    state.settings.ensure_writable().map_err(settings_failure)?;
+    let mut next = state.settings.get();
+    if state.registry.get(&body.id).is_some() || next.providers.instance(&body.id).is_some() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "reader_exists",
+            format!("a reader named '{}' already exists", body.id),
+        ));
+    }
+    let instance = crate::settings::ProviderInstance {
+        id: body.id.clone(),
+        kind: body.kind.clone(),
+        config: body.config.clone(),
+    };
+    next.providers.instances.push(instance.clone());
+    crate::settings::validate(&next).map_err(settings_failure)?;
+    let reader = crate::providers::build(&body.id, &body.kind, Value::Null).ok_or_else(|| {
+        fail(StatusCode::BAD_REQUEST, "invalid_settings", format!("unknown kind '{}'", body.kind))
+    })?;
+    if !body.config.is_null() {
+        reader.set_config(body.config.clone()).await.map_err(|e| reader_failure(&body.id, e))?;
+    }
+    state
+        .settings
+        .update(|s| s.providers.instances.push(instance))
+        .map_err(settings_failure)?;
+    state
+        .registry
+        .insert(reader.clone())
+        .map_err(|e| fail(StatusCode::CONFLICT, "reader_exists", e))?;
+    Ok((StatusCode::CREATED, Json(provider_detail_of(&state, reader).await)))
+}
+
+#[utoipa::path(delete, path = "/api/v1/providers/{id}", tag = "providers",
+    params(("id" = String, Path, description = "Reader name")),
+    responses(
+        (status = 204, description = "Reader removed"),
+        (status = 401, description = "This application is locked", body = ApiError),
+        (status = 404, description = "Unknown reader", body = ApiError),
+        (status = 409, description = "It is the active reader, it is in a transaction, or the settings file belongs to a newer version", body = ApiError)))]
+async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    _: Unlocked,
+) -> Result<StatusCode, ApiFailure> {
+    let _edit = state.registry.edit().await;
+    let reader = provider_or_404(&state, &id)?;
+    if state.settings.get().providers.active == id {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "active_reader",
+            format!("'{id}' is the active reader: make another reader active before removing it"),
+        ));
+    }
+    if reader.status().await.busy {
+        return Err(busy_reader(&id));
+    }
+    state
+        .settings
+        .update(|s| s.providers.instances.retain(|i| i.id != id))
+        .map_err(settings_failure)?;
+    state.registry.remove(&id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(get, path = "/api/v1/providers/{id}", tag = "providers",
@@ -813,13 +980,14 @@ async fn put_provider_config(
     _: Unlocked,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiFailure> {
+    let _edit = state.registry.edit().await;
     let p = provider_or_404(&state, &id)?;
     state.settings.ensure_writable().map_err(settings_failure)?;
     p.set_config(body.clone()).await.map_err(provider_error)?;
     state
         .settings
         .update(|s| {
-            s.providers.configs.insert(id.clone(), body.clone());
+            s.providers.set_config(&id, body.clone());
         })
         .map_err(settings_failure)?;
     Ok(Json(p.get_config().await))
@@ -872,6 +1040,8 @@ async fn index() -> Json<Value> {
         put_settings,
         activity,
         list_providers,
+        create_provider,
+        delete_provider,
         get_active_provider,
         set_active_provider,
         get_provider,
@@ -906,6 +1076,8 @@ async fn index() -> Json<Value> {
         crate::settings::ServerSettings,
         crate::settings::AppBehaviorSettings,
         crate::settings::ProvidersSettings,
+        crate::settings::ProviderInstance,
+        NewReader,
         ActivityEntry,
         ProviderMetadata,
         ProviderStatus,
@@ -948,7 +1120,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/unlock", post(auth_unlock))
         .route("/api/v1/auth/lock", post(auth_lock))
         .route("/api/v1/events", get(events_status))
-        .route("/api/v1/providers", get(list_providers))
+        .route("/api/v1/providers", get(list_providers).post(create_provider))
         .route(
             "/api/v1/providers/active",
             get(get_active_provider).put(set_active_provider),
@@ -957,7 +1129,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/providers/active/functions/{function}/invoke",
             post(invoke_on_active),
         )
-        .route("/api/v1/providers/{id}", get(get_provider))
+        .route("/api/v1/providers/{id}", get(get_provider).delete(delete_provider))
         .route(
             "/api/v1/providers/{id}/config",
             get(get_provider_config).put(put_provider_config),
@@ -1005,9 +1177,8 @@ mod tests {
             .unwrap();
         }
         let settings = Arc::new(SettingsStore::at(dir.join("settings.json")));
-        let registry = Arc::new(ProviderRegistry::new(vec![Arc::new(SandboxProvider::new(
-            Value::Null,
-        ))]));
+        // Built from the settings, as the app builds it: the default install's two readers.
+        let registry = Arc::new(ProviderRegistry::from_instances(&settings.get().providers.instances));
         AppState::new(settings, registry, Arc::new(AuthState::new(admin_file)))
     }
 
@@ -1209,6 +1380,114 @@ mod tests {
             send(&state, "PUT", "/api/v1/settings", Some(&token), Some(current)).await;
 
         assert_eq!(status, StatusCode::OK, "body: {body}");
+    }
+
+    // ------------------------------------------------------------ named readers
+
+    /// A second reader is added under a name, answers at that name, and goes again.
+    #[tokio::test]
+    async fn a_reader_is_added_used_and_removed_by_name() {
+        let state = test_state();
+        let (status, body) = send(&state, "POST", "/api/v1/providers", None,
+            Some(json!({ "id": "counter", "kind": "sandbox", "config": { "failRate": 0, "terminalId": "SBX00002" } }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!((body["metadata"]["id"].as_str(), body["metadata"]["kind"].as_str()), (Some("counter"), Some("sandbox")));
+
+        let (_, list) = send(&state, "GET", "/api/v1/providers", None, None).await;
+        let ids: Vec<&str> = list.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["saman-ssp1126", "sandbox", "counter"]);
+        assert_eq!(list[2]["kind"], "sandbox");
+        assert_eq!(state.settings.get().providers.config_of("counter")["terminalId"], "SBX00002");
+
+        let (status, _) = send(&state, "POST", "/api/v1/providers/counter/functions/connectionTest/invoke", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send(&state, "DELETE", "/api/v1/providers/counter", None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&state, "GET", "/api/v1/providers/counter", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(state.settings.get().providers.instance("counter").is_none());
+    }
+
+    #[tokio::test]
+    async fn adding_or_removing_a_reader_is_locked_without_a_token() {
+        let state = state_with_password(Some("open sesame"));
+        let (status, _) = send(&state, "POST", "/api/v1/providers", None,
+            Some(json!({ "id": "counter", "kind": "sandbox" }))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(&state, "DELETE", "/api/v1/providers/saman-ssp1126", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(state.registry.get("saman-ssp1126").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_taken_bad_or_reserved_name_and_an_unknown_kind_are_refused() {
+        let state = test_state();
+        for (body, want, code) in [
+            (json!({ "id": "sandbox", "kind": "sandbox" }), StatusCode::CONFLICT, "reader_exists"),
+            (json!({ "id": "Counter 1", "kind": "sandbox" }), StatusCode::BAD_REQUEST, "invalid_settings"),
+            (json!({ "id": "active", "kind": "sandbox" }), StatusCode::BAD_REQUEST, "invalid_settings"),
+            (json!({ "id": "counter", "kind": "ingenico" }), StatusCode::BAD_REQUEST, "invalid_settings"),
+            (json!({ "id": "counter", "kind": "saman-ssp1126", "config": { "transport": "pigeon" } }), StatusCode::BAD_REQUEST, "invalid_params"),
+        ] {
+            let (status, got) = send(&state, "POST", "/api/v1/providers", None, Some(body.clone())).await;
+            assert_eq!((status, got["code"].as_str()), (want, Some(code)), "{body} → {got}");
+        }
+        assert_eq!(state.registry.all().len(), 2, "nothing was added");
+        assert_eq!(state.settings.get().providers.instances.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_active_reader_cannot_be_removed() {
+        let state = test_state();
+        let (status, body) = send(&state, "DELETE", "/api/v1/providers/sandbox", None, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "active_reader");
+        assert!(body["error"].as_str().unwrap().contains("'sandbox'"), "{body}");
+        assert!(state.registry.get("sandbox").is_some());
+    }
+
+    /// An older console or script still PUTs `providers.configs`: the readers are kept.
+    #[tokio::test]
+    async fn an_old_shaped_settings_body_keeps_the_readers() {
+        let state = test_state();
+        let mut body = serde_json::to_value(state.settings.get()).unwrap();
+        body["providers"] = json!({ "active": "sandbox", "configs": { "sandbox": { "failRate": 0, "terminalId": "SBX00009" } } });
+        let (status, got) = send(&state, "PUT", "/api/v1/settings", None, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        let s = state.settings.get();
+        assert_eq!(s.providers.instances.len(), 2);
+        assert_eq!(s.providers.config_of("sandbox")["terminalId"], "SBX00009");
+    }
+
+    /// The settings document is a whole: a reader it adds is created, one it leaves out is removed.
+    #[tokio::test]
+    async fn a_settings_write_adds_and_removes_readers() {
+        let state = test_state();
+        let mut next = state.settings.get();
+        next.providers.instances.push(crate::settings::ProviderInstance {
+            id: "drill".into(), kind: "sandbox".into(), config: Value::Null,
+        });
+        let (status, got) = send(&state, "PUT", "/api/v1/settings", None, Some(serde_json::to_value(&next).unwrap())).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        let (status, _) = send(&state, "GET", "/api/v1/providers/drill", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        next.providers.instances.retain(|i| i.id != "drill");
+        let (status, _) = send(&state, "PUT", "/api/v1/settings", None, Some(serde_json::to_value(&next).unwrap())).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(&state, "GET", "/api/v1/providers/drill", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_readers_kind_cannot_change() {
+        let state = test_state();
+        let mut next = serde_json::to_value(state.settings.get()).unwrap();
+        next["providers"]["instances"][0]["kind"] = json!("sandbox");
+        let (status, got) = send(&state, "PUT", "/api/v1/settings", None, Some(next)).await;
+        assert_eq!((status, got["code"].as_str()), (StatusCode::BAD_REQUEST, Some("kind_fixed")), "{got}");
+        assert_eq!(state.registry.get("saman-ssp1126").unwrap().kind(), "saman-ssp1126");
     }
 
     #[tokio::test]

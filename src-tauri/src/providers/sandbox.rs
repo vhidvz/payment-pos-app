@@ -121,15 +121,22 @@ impl SandboxState {
 }
 
 pub struct SandboxProvider {
+    /// The reader's name; a PC may simulate several.
+    id: String,
     state: Arc<Mutex<SandboxState>>,
 }
 
 impl SandboxProvider {
+    /// The simulator named after its kind, as every install before named readers had.
     pub fn new(config: Value) -> Self {
+        Self::with_id(PROVIDER_ID, config)
+    }
+
+    pub fn with_id(id: &str, config: Value) -> Self {
         let cfg = match config {
             Value::Null => SandboxConfig::default(),
             other => serde_json::from_value(other).unwrap_or_else(|e| {
-                tracing::warn!("stored sandbox config is invalid ({e}); using defaults");
+                tracing::warn!("stored config of reader '{id}' is invalid ({e}); using defaults");
                 SandboxConfig::default()
             }),
         };
@@ -139,6 +146,7 @@ impl SandboxProvider {
             .unwrap_or(0x9E3779B97F4A7C15)
             | 1;
         Self {
+            id: id.into(),
             state: Arc::new(Mutex::new(SandboxState {
                 cfg,
                 init_pending: false,
@@ -155,13 +163,18 @@ fn to_json<T: serde::Serialize>(v: T) -> Result<Value, ProviderError> {
 
 #[async_trait]
 impl Provider for SandboxProvider {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
         PROVIDER_ID
     }
 
     fn metadata(&self) -> ProviderMetadata {
         ProviderMetadata {
-            id: PROVIDER_ID.into(),
+            id: self.id.clone(),
+            kind: PROVIDER_ID.into(),
             name: "Sandbox terminal".into(),
             vendor: "Ledger POS (built-in)".into(),
             model: Some("Simulator".into()),

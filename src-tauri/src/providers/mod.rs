@@ -7,8 +7,10 @@
 pub mod saman;
 pub mod sandbox;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+/// Every kind of terminal this build drives, in the order a fresh install lists them.
+pub const KINDS: [&str; 2] = [saman::PROVIDER_ID, sandbox::PROVIDER_ID];
+
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -38,8 +40,10 @@ pub enum ProviderError {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderMetadata {
-    /// Stable provider identifier used in API routes.
+    /// The reader's name, used in API routes (`/api/v1/providers/{id}/…`).
     pub id: String,
+    /// The terminal kind this reader drives (`saman-ssp1126`, `sandbox`).
+    pub kind: String,
     /// Human display name.
     pub name: String,
     pub vendor: String,
@@ -193,7 +197,10 @@ pub struct ProviderStatus {
 
 #[async_trait]
 pub trait Provider: Send + Sync {
-    fn id(&self) -> &'static str;
+    /// The reader's name — what callers put in the URL.
+    fn id(&self) -> &str;
+    /// The terminal kind, one of [`KINDS`]; fixed for the reader's life.
+    fn kind(&self) -> &'static str;
     fn metadata(&self) -> ProviderMetadata;
     fn functions(&self) -> Vec<FunctionSpec>;
     fn function(&self, id: &str) -> Option<FunctionSpec> {
@@ -219,23 +226,74 @@ pub trait Provider: Send + Sync {
 
 // ----------------------------------------------------------------- registry
 
+/// A reader of `kind` under the name `id`, or `None` for a kind this build does not drive.
+pub fn build(id: &str, kind: &str, config: Value) -> Option<Arc<dyn Provider>> {
+    match kind {
+        saman::PROVIDER_ID => Some(Arc::new(saman::SamanProvider::with_id(id, config))),
+        sandbox::PROVIDER_ID => Some(Arc::new(sandbox::SandboxProvider::with_id(id, config))),
+        _ => None,
+    }
+}
+
+/// The live readers, by name. Readers come and go while others transact: a caller holds the
+/// reader's `Arc` for the length of its call, so removing or replacing one never cuts short a
+/// transaction already running on it, and never touches another reader's connection.
 pub struct ProviderRegistry {
-    providers: Vec<Arc<dyn Provider>>,
-    by_id: HashMap<&'static str, Arc<dyn Provider>>,
+    readers: RwLock<Vec<Arc<dyn Provider>>>,
+    /// Held by every request that adds, removes or reconfigures a reader, across its check,
+    /// its settings write and its registry change — two such requests never interleave.
+    edits: tokio::sync::Mutex<()>,
 }
 
 impl ProviderRegistry {
     pub fn new(providers: Vec<Arc<dyn Provider>>) -> Self {
-        let by_id = providers.iter().map(|p| (p.id(), p.clone())).collect();
-        Self { providers, by_id }
+        Self { readers: RwLock::new(providers), edits: tokio::sync::Mutex::new(()) }
     }
 
-    pub fn all(&self) -> &[Arc<dyn Provider>] {
-        &self.providers
+    /// Serialise a change to the set of readers or their configuration.
+    pub async fn edit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.edits.lock().await
+    }
+
+    /// One reader per instance in the settings, in their order. An instance of a kind this
+    /// build does not drive is skipped and logged — the settings keep it untouched.
+    pub fn from_instances(instances: &[crate::settings::ProviderInstance]) -> Self {
+        let readers = instances
+            .iter()
+            .filter_map(|i| {
+                let built = build(&i.id, &i.kind, i.config.clone());
+                if built.is_none() {
+                    tracing::warn!("reader '{}' is of unknown kind '{}'; skipped", i.id, i.kind);
+                }
+                built
+            })
+            .collect();
+        Self::new(readers)
+    }
+
+    pub fn all(&self) -> Vec<Arc<dyn Provider>> {
+        self.readers.read().expect("registry").clone()
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn Provider>> {
-        self.by_id.get(id).cloned()
+        self.readers.read().expect("registry").iter().find(|p| p.id() == id).cloned()
+    }
+
+    /// Add a reader; refused when its name is taken.
+    pub fn insert(&self, reader: Arc<dyn Provider>) -> Result<(), String> {
+        let mut readers = self.readers.write().expect("registry");
+        if readers.iter().any(|p| p.id() == reader.id()) {
+            return Err(format!("a reader named '{}' already exists", reader.id()));
+        }
+        readers.push(reader);
+        Ok(())
+    }
+
+    /// Take a reader out; a transaction already running on it finishes on its own `Arc`.
+    pub fn remove(&self, id: &str) -> Option<Arc<dyn Provider>> {
+        let mut readers = self.readers.write().expect("registry");
+        let at = readers.iter().position(|p| p.id() == id)?;
+        Some(readers.remove(at))
     }
 }
 
@@ -572,4 +630,43 @@ pub fn terminal_function_specs() -> Vec<FunctionSpec> {
             example: Some(json!({ "billId": "1234567890123" })),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::ProviderInstance;
+
+    fn inst(id: &str, kind: &str) -> ProviderInstance {
+        ProviderInstance { id: id.into(), kind: kind.into(), config: Value::Null }
+    }
+
+    #[test]
+    fn the_registry_holds_each_reader_under_its_name() {
+        let r = ProviderRegistry::from_instances(&[
+            inst("saman-ssp1126", "saman-ssp1126"),
+            inst("counter", "saman-ssp1126"),
+            inst("sandbox", "sandbox"),
+        ]);
+        let ids: Vec<String> = r.all().iter().map(|p| p.id().to_string()).collect();
+        assert_eq!(ids, ["saman-ssp1126", "counter", "sandbox"]);
+        let counter = r.get("counter").expect("by name");
+        assert_eq!((counter.kind(), counter.metadata().id.as_str()), ("saman-ssp1126", "counter"));
+    }
+
+    #[test]
+    fn a_reader_of_an_unknown_kind_is_skipped() {
+        let r = ProviderRegistry::from_instances(&[inst("old", "ingenico"), inst("sandbox", "sandbox")]);
+        assert!(r.get("old").is_none());
+        assert_eq!(r.all().len(), 1);
+    }
+
+    #[test]
+    fn a_taken_name_cannot_be_inserted_and_a_removed_one_is_gone() {
+        let r = ProviderRegistry::from_instances(&[inst("sandbox", "sandbox")]);
+        assert!(r.insert(build("sandbox", "sandbox", Value::Null).unwrap()).is_err());
+        assert!(r.insert(build("drill", "sandbox", Value::Null).unwrap()).is_ok());
+        assert!(r.remove("drill").is_some());
+        assert!(r.get("drill").is_none() && r.remove("drill").is_none());
+    }
 }

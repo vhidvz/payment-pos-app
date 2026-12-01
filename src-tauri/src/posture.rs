@@ -35,7 +35,7 @@ pub fn security_view(s: &Settings) -> Value {
         },
         "provider": {
             "active": s.providers.active,
-            "config": s.providers.configs.get(&s.providers.active).cloned().unwrap_or(Value::Null),
+            "config": s.providers.config_of(&s.providers.active),
         },
     })
 }
@@ -76,6 +76,22 @@ pub fn canonical_json(v: &Value) -> String {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The settings as a change is described: readers keyed by name rather than listed, so a
+/// change names the reader (`providers.instances.counter.config.host`) instead of "the list".
+pub fn diff_view(s: &Settings) -> Value {
+    let mut v = serde_json::to_value(s).unwrap_or(Value::Null);
+    let keyed: Map<String, Value> = s
+        .providers
+        .instances
+        .iter()
+        .map(|i| (i.id.clone(), serde_json::to_value(i).unwrap_or(Value::Null)))
+        .collect();
+    if let Some(p) = v.get_mut("providers") {
+        p["instances"] = Value::Object(keyed);
+    }
+    v
 }
 
 /// The dotted paths at which two settings documents differ — names only, never
@@ -171,10 +187,7 @@ mod tests {
     fn settings() -> Settings {
         let mut s = Settings::default();
         s.providers.active = "sandbox".into();
-        s.providers.configs.insert(
-            "sandbox".into(),
-            json!({ "failRate": 0, "terminalId": "SBX00001" }),
-        );
+        s.providers.set_config("sandbox", json!({ "failRate": 0, "terminalId": "SBX00001" }));
         s
     }
 
@@ -183,10 +196,7 @@ mod tests {
         let a = settings();
         let mut b = settings();
         // Same config, keys inserted the other way round.
-        b.providers.configs.insert(
-            "sandbox".into(),
-            json!({ "terminalId": "SBX00001", "failRate": 0 }),
-        );
+        b.providers.set_config("sandbox", json!({ "terminalId": "SBX00001", "failRate": 0 }));
         assert_eq!(security_digest(&a), security_digest(&b));
         assert!(security_digest(&a).starts_with("sha256:"));
     }
@@ -197,10 +207,7 @@ mod tests {
         let mut cors = settings();
         cors.server.cors_allow_all = true;
         let mut terminal = settings();
-        terminal.providers.configs.insert(
-            "sandbox".into(),
-            json!({ "failRate": 0, "terminalId": "OTHER" }),
-        );
+        terminal.providers.set_config("sandbox", json!({ "failRate": 0, "terminalId": "OTHER" }));
         let mut port = settings();
         port.server.port = 9999;
         assert_ne!(base, security_digest(&cors));
@@ -221,22 +228,32 @@ mod tests {
 
     #[test]
     fn changed_paths_names_the_leaves_and_never_the_values() {
-        let a = serde_json::to_value(settings()).unwrap();
+        let a = diff_view(&settings());
         let mut s = settings();
         s.server.cors_allow_all = true;
-        s.providers.configs.insert(
-            "sandbox".into(),
-            json!({ "failRate": 1, "terminalId": "SBX00001" }),
-        );
-        let b = serde_json::to_value(s).unwrap();
+        s.providers.set_config("sandbox", json!({ "failRate": 1, "terminalId": "SBX00001" }));
+        let b = diff_view(&s);
         assert_eq!(
             changed_paths(&a, &b),
             vec![
-                "providers.configs.sandbox.failRate".to_string(),
+                "providers.instances.sandbox.config.failRate".to_string(),
                 "server.corsAllowAll".to_string()
             ]
         );
         assert!(changed_paths(&a, &a).is_empty());
+    }
+
+    /// A reader added or removed is named, not reported as "the list changed".
+    #[test]
+    fn changed_paths_name_the_reader_added() {
+        let a = diff_view(&settings());
+        let mut s = settings();
+        s.providers.instances.push(crate::settings::ProviderInstance {
+            id: "counter".into(),
+            kind: "saman-ssp1126".into(),
+            config: json!({ "host": "192.168.1.50" }),
+        });
+        assert_eq!(changed_paths(&a, &diff_view(&s)), vec!["providers.instances.counter".to_string()]);
     }
 
     #[test]

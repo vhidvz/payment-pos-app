@@ -46,7 +46,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use utoipa::ToSchema;
 
-use crate::posture::{changed_paths, posture, security_digest};
+use crate::posture::{changed_paths, diff_view, posture, security_digest};
 use crate::security::AdminConfig;
 use crate::server::AppState;
 use crate::settings::Settings;
@@ -792,10 +792,7 @@ pub async fn run(state: AppState) {
                     break;
                 }
                 let next = rx.borrow_and_update().clone();
-                let paths = changed_paths(
-                    &serde_json::to_value(&settings_before).unwrap_or(Value::Null),
-                    &serde_json::to_value(&next).unwrap_or(Value::Null),
-                );
+                let paths = changed_paths(&diff_view(&settings_before), &diff_view(&next));
                 if !paths.is_empty() {
                     bus.emit(&state, types::SETTINGS_CHANGED, json!({
                         "changed": paths,

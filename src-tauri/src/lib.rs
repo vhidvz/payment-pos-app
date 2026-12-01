@@ -35,7 +35,7 @@ use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::providers::{saman::SamanProvider, sandbox::SandboxProvider, ProviderRegistry};
+use crate::providers::ProviderRegistry;
 use crate::server::AppState;
 use crate::security::AuthState;
 use crate::settings::SettingsStore;
@@ -53,17 +53,7 @@ pub fn init_tracing() {
 pub fn build_state() -> AppState {
     let settings = Arc::new(SettingsStore::load());
     let s = settings.get();
-    let cfg = |id: &str| {
-        s.providers
-            .configs
-            .get(id)
-            .cloned()
-            .unwrap_or(serde_json::Value::Null)
-    };
-    let registry = Arc::new(ProviderRegistry::new(vec![
-        Arc::new(SamanProvider::new(cfg(providers::saman::PROVIDER_ID))),
-        Arc::new(SandboxProvider::new(cfg(providers::sandbox::PROVIDER_ID))),
-    ]));
+    let registry = Arc::new(ProviderRegistry::from_instances(&s.providers.instances));
     let auth = Arc::new(AuthState::new(crate::security::admin_path()));
     let mut state = AppState::new(settings.clone(), registry, auth);
     // Undelivered webhook messages survive a restart in the real app.

@@ -42,19 +42,28 @@ fn ago(age: Duration) -> String {
 }
 
 pub struct SamanProvider {
+    /// The reader's name; one PC may hold several SSP1126 readers.
+    id: String,
+    /// This reader's own client — its own connection, its own one-transaction-at-a-time lock.
     client: Arc<Mutex<SamanClient>>,
 }
 
 impl SamanProvider {
+    /// A reader named after its kind, as every install before named readers had.
     pub fn new(config: Value) -> Self {
+        Self::with_id(PROVIDER_ID, config)
+    }
+
+    pub fn with_id(id: &str, config: Value) -> Self {
         let cfg = match config {
             Value::Null => SamanConfig::default(),
             other => serde_json::from_value(other).unwrap_or_else(|e| {
-                tracing::warn!("stored saman-ssp1126 config is invalid ({e}); using defaults");
+                tracing::warn!("stored config of reader '{id}' is invalid ({e}); using defaults");
                 SamanConfig::default()
             }),
         };
         Self {
+            id: id.into(),
             client: Arc::new(Mutex::new(SamanClient::new(cfg))),
         }
     }
@@ -214,13 +223,18 @@ pub fn invoke_local_utility(function: &str, params: &Value) -> Option<Result<Val
 
 #[async_trait]
 impl Provider for SamanProvider {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
         PROVIDER_ID
     }
 
     fn metadata(&self) -> ProviderMetadata {
         ProviderMetadata {
-            id: PROVIDER_ID.into(),
+            id: self.id.clone(),
+            kind: PROVIDER_ID.into(),
             name: "Saman SSP1126".into(),
             vendor: "Saman Electronic Payment (SEP)".into(),
             model: Some("SSP1126".into()),
@@ -584,6 +598,58 @@ mod tests {
             second.iter().any(|l| l.contains("waiting")),
             "the reconnect gap was forgotten after a no-op config write; trace: {second:?}"
         );
+    }
+
+    /// Two readers of one kind on one PC — Landau's and the shop's own — each own their
+    /// connection: neither waits for, nor is refused because of, the other.
+    #[tokio::test]
+    async fn two_readers_of_one_kind_transact_at_once() {
+        let (pa, pb) = (
+            client::tests_support::spawn_fake_terminal(&[]).await,
+            client::tests_support::spawn_fake_terminal(&[]).await,
+        );
+        let a = SamanProvider::with_id("landau", full_cfg(pa, 0));
+        let b = SamanProvider::with_id("counter", full_cfg(pb, 0));
+        assert_eq!((a.id(), b.id(), a.kind(), b.kind()), ("landau", "counter", PROVIDER_ID, PROVIDER_ID));
+        assert_eq!(a.metadata().id, "landau");
+        assert_eq!(a.metadata().kind, PROVIDER_ID);
+
+        let (ra, rb) = tokio::join!(
+            a.invoke("connectionTest", json!({})),
+            b.invoke("connectionTest", json!({}))
+        );
+        assert_eq!(ra.expect("reader a")["ok"], true);
+        assert_eq!(rb.expect("reader b")["ok"], true);
+
+        // Control: the same reader twice at once is still one transaction at a time.
+        let (r1, r2) = tokio::join!(
+            a.invoke("connectionTest", json!({})),
+            a.invoke("connectionTest", json!({}))
+        );
+        assert!(
+            matches!(r1, Err(ProviderError::Busy)) || matches!(r2, Err(ProviderError::Busy)),
+            "one reader must refuse a second transaction"
+        );
+    }
+
+    /// Reconfiguring or removing one reader leaves another's transaction running.
+    #[tokio::test]
+    async fn changing_one_reader_leaves_the_others_transaction_intact() {
+        let (pa, pb) = (
+            client::tests_support::spawn_fake_terminal(&[]).await,
+            client::tests_support::spawn_fake_terminal(&[]).await,
+        );
+        let registry = crate::providers::ProviderRegistry::new(vec![
+            std::sync::Arc::new(SamanProvider::with_id("landau", full_cfg(pa, 0))),
+            std::sync::Arc::new(SamanProvider::with_id("counter", full_cfg(pb, 0))),
+        ]);
+        let a = registry.get("landau").unwrap();
+        let sale = tokio::spawn(async move { a.invoke("connectionTest", json!({})).await });
+        let b = registry.get("counter").unwrap();
+        b.set_config(full_cfg(pb, 5)).await.expect("the other reader reconfigured");
+        registry.remove("counter");
+        assert_eq!(sale.await.unwrap().expect("the sale finished")["ok"], true);
+        assert!(registry.get("counter").is_none());
     }
 
     /// Control: without the config write, the gap is honoured.
