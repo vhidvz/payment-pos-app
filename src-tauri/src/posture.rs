@@ -8,6 +8,8 @@
 //! file is only read at start-up, so no event fires for the edit itself, but the
 //! very next message carries a different fingerprint.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -23,9 +25,29 @@ use crate::settings::Settings;
 /// purpose: it changes nothing a payment depends on, and a fingerprint that moved
 /// with it would raise alarms nobody can act on.
 pub fn security_view(s: &Settings) -> Value {
+    security_view_of(s, &s.providers.active)
+}
+
+/// What one reader's fingerprint covers: the server settings every reader shares, and that
+/// reader's name and configuration — nothing of any other reader, so the shop adding,
+/// changing or removing its own reader never moves the fingerprint of the one a receiver
+/// accepted.
+///
+/// The reader sits under `provider.active`, the key 1.2 used for the one reader it had: a
+/// migrated install's active reader keeps exactly its 1.2 fingerprint, so no receiver
+/// revokes it on upgrade. The kind joins the view only when it differs from the name —
+/// never for a migrated reader, which is named after its kind; always for a reader added
+/// later; and so also for one re-created under a kind's name as another kind.
+pub fn security_view_of(s: &Settings, reader: &str) -> Value {
     let mut origins = s.server.cors_allowed_origins.clone();
     origins.sort();
     origins.dedup();
+    let mut provider = json!({ "active": reader, "config": s.providers.config_of(reader) });
+    if let Some(i) = s.providers.instance(reader) {
+        if i.kind != i.id {
+            provider["kind"] = json!(i.kind);
+        }
+    }
     json!({
         "server": {
             "host": s.server.host,
@@ -33,17 +55,24 @@ pub fn security_view(s: &Settings) -> Value {
             "corsAllowAll": s.server.cors_allow_all,
             "corsAllowedOrigins": origins,
         },
-        "provider": {
-            "active": s.providers.active,
-            "config": s.providers.config_of(&s.providers.active),
-        },
+        "provider": provider,
     })
 }
 
-/// `sha256:<hex>` over the canonical form of [`security_view`].
+/// The device's fingerprint: the active reader's ([`digest_of`]).
 pub fn security_digest(s: &Settings) -> String {
-    let canonical = canonical_json(&security_view(s));
+    digest_of(s, &s.providers.active)
+}
+
+/// `sha256:<hex>` over the canonical form of [`security_view_of`] the reader.
+pub fn digest_of(s: &Settings, reader: &str) -> String {
+    let canonical = canonical_json(&security_view_of(s, reader));
     format!("sha256:{}", hex(&Sha256::digest(canonical.as_bytes())))
+}
+
+/// Every reader's own fingerprint, by name.
+pub fn instance_digests(s: &Settings) -> BTreeMap<String, String> {
+    s.providers.instances.iter().map(|i| (i.id.clone(), digest_of(s, &i.id))).collect()
 }
 
 /// JSON with every object's keys sorted, recursively.
@@ -139,9 +168,12 @@ pub struct Posture {
     /// device's word should want `passwordSet && !unlocked`.
     pub unlocked: bool,
     pub auto_lock_minutes: u32,
-    /// See [`security_digest`].
+    /// The active reader's fingerprint — see [`security_digest`].
     pub security_digest: String,
     pub active_provider: String,
+    /// Every reader's own fingerprint, by name. A receiver that accepted one reader of
+    /// several — by name, not as "the active one" — checks the entry under that name.
+    pub instance_digests: BTreeMap<String, String>,
 }
 
 pub fn posture(auth: &AuthState, settings: &Settings) -> Posture {
@@ -152,6 +184,7 @@ pub fn posture(auth: &AuthState, settings: &Settings) -> Posture {
         auto_lock_minutes: admin.auto_lock_minutes,
         security_digest: security_digest(settings),
         active_provider: settings.providers.active.clone(),
+        instance_digests: instance_digests(settings),
     }
 }
 
@@ -213,6 +246,61 @@ mod tests {
         assert_ne!(base, security_digest(&cors));
         assert_ne!(base, security_digest(&terminal));
         assert_ne!(base, security_digest(&port));
+    }
+
+    fn add(s: &mut Settings, id: &str, kind: &str, config: Value) {
+        s.providers.instances.push(crate::settings::ProviderInstance { id: id.into(), kind: kind.into(), config });
+    }
+
+    /// 1.2's view, written out literally: a migrated install must keep this exact digest,
+    /// or every receiver that recorded it would revoke the device on upgrade.
+    #[test]
+    fn a_migrated_install_keeps_its_1_2_digest() {
+        let mut s = settings();
+        s.providers.active = "saman-ssp1126".into();
+        s.providers.set_config("saman-ssp1126", json!({ "transport": "tcp", "host": "192.168.1.198", "port": 1197 }));
+        let mut origins = s.server.cors_allowed_origins.clone();
+        origins.sort();
+        let v1 = json!({
+            "server": { "host": s.server.host, "port": s.server.port, "corsAllowAll": false, "corsAllowedOrigins": origins },
+            "provider": { "active": "saman-ssp1126", "config": { "transport": "tcp", "host": "192.168.1.198", "port": 1197 } },
+        });
+        let want = format!("sha256:{}", hex(&Sha256::digest(canonical_json(&v1).as_bytes())));
+        assert_eq!(security_digest(&s), want);
+    }
+
+    /// Q-1: the shop adding, changing or removing its own reader never moves the fingerprint
+    /// of the reader a receiver accepted.
+    #[test]
+    fn another_reader_never_moves_the_active_digest() {
+        let base = settings();
+        let mut added = settings();
+        add(&mut added, "counter", "saman-ssp1126", json!({ "host": "192.168.1.50" }));
+        let mut changed = added.clone();
+        changed.providers.set_config("counter", json!({ "host": "192.168.1.51" }));
+        assert_eq!(security_digest(&base), security_digest(&added));
+        assert_eq!(security_digest(&base), security_digest(&changed));
+        assert_ne!(digest_of(&added, "counter"), digest_of(&changed, "counter"), "the counter's own digest moves");
+    }
+
+    #[test]
+    fn every_reader_has_its_own_digest() {
+        let mut s = settings();
+        add(&mut s, "counter", "sandbox", json!({ "failRate": 0, "terminalId": "SBX00001" }));
+        let all = instance_digests(&s);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["counter", "saman-ssp1126", "sandbox"]);
+        assert_eq!(all["sandbox"], security_digest(&s), "the active reader's is the device digest");
+        assert_ne!(all["counter"], all["sandbox"], "same config, different reader");
+    }
+
+    /// A reader removed and re-added under a kind's name as another kind is not the same reader.
+    #[test]
+    fn a_reader_recreated_as_another_kind_moves_its_digest() {
+        let s = settings();
+        let mut swapped = settings();
+        swapped.providers.instances.retain(|i| i.id != "sandbox");
+        add(&mut swapped, "sandbox", "saman-ssp1126", json!({ "failRate": 0, "terminalId": "SBX00001" }));
+        assert_ne!(digest_of(&s, "sandbox"), digest_of(&swapped, "sandbox"));
     }
 
     #[test]

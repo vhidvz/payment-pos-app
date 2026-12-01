@@ -762,7 +762,7 @@ async fn invoke_on(
     state.activity.push(entry);
 
     outcome
-        .map(|v| Json(attest(state, p.id(), &function, &request, posture_before, v)))
+        .map(|v| Json(attest(state, p.id(), p.kind(), &function, &request, posture_before, v)))
         .map_err(provider_error)
 }
 
@@ -781,14 +781,18 @@ fn receipt_posture(state: &AppState) -> Option<crate::posture::Posture> {
 /// object, the reply is returned untouched: signing is opt-in and never changes
 /// what an existing integration reads.
 ///
-/// **Only for the active provider.** Any provider can be invoked by id, the built-in
-/// `sandbox` included — and a simulated approval signed with the device's key and
-/// posture would be a forged sale anyone on this machine could mint. The posture's
-/// fingerprint covers the active provider alone, so it is also the only one a
-/// receiver could check.
+/// **The active reader, and any other reader that drives a real terminal.** Any reader can
+/// be invoked by name without a password — and a simulated approval from a `sandbox` reader
+/// on the side, signed with the device's key and posture, would be a forged sale anyone on
+/// this machine could mint; so a sandbox is signed only while it is the active reader, as in
+/// 1.2. A real reader's receipt names the reader (`provider`) and its kind (`providerKind`),
+/// and the posture carries that reader's own fingerprint in `instanceDigests`: a receiver
+/// that accepted one reader takes no other reader's receipt for it.
+#[allow(clippy::too_many_arguments)]
 fn attest(
     state: &AppState,
     provider: &str,
+    kind: &str,
     function: &str,
     request: &Value,
     posture_before: Option<crate::posture::Posture>,
@@ -799,10 +803,10 @@ fn attest(
     let (Some(key), Some(before)) = (admin.receipt_key.as_ref(), posture_before) else {
         return reply;
     };
-    if provider != state.settings.get().providers.active {
+    if provider != state.settings.get().providers.active && kind == crate::providers::sandbox::PROVIDER_ID {
         return reply;
     }
-    sign_receipt(key, admin.events.device_id.as_deref(), provider, function, request, &before, &after, reply)
+    sign_receipt(key, admin.events.device_id.as_deref(), provider, kind, function, request, &before, &after, reply)
 }
 
 /// Add the token. The claims carry the posture **from before** the operation, and
@@ -813,6 +817,7 @@ fn sign_receipt(
     key: &crate::receipts::ReceiptKey,
     device_id: Option<&str>,
     provider: &str,
+    kind: &str,
     function: &str,
     request: &Value,
     before: &crate::posture::Posture,
@@ -832,6 +837,7 @@ fn sign_receipt(
         chrono::Utc::now().timestamp(),
         &uuid::Uuid::new_v4().simple().to_string(),
     );
+    claims["providerKind"] = Value::String(kind.to_string());
     claims["postureChanged"] = Value::Bool(before != after);
     match crate::receipts::sign_jws(key, &claims) {
         Ok(token) => reply["attestation"] = Value::String(token),
@@ -1968,6 +1974,60 @@ mod tests {
         assert!(body.get("attestation").is_none(), "a non-active provider must not be signed: {body}");
     }
 
+    fn add_reader(state: &AppState, id: &str, kind: &str, config: Value) {
+        state
+            .settings
+            .update(|s| s.providers.instances.push(crate::settings::ProviderInstance { id: id.into(), kind: kind.into(), config }))
+            .unwrap();
+    }
+
+    /// A shop's own Saman reader, not the active one, is signed — under its own name and kind,
+    /// with its own fingerprint beside the active reader's.
+    #[tokio::test]
+    async fn a_second_real_reader_is_signed_under_its_own_name() {
+        let key = ReceiptKey::generate(None).unwrap();
+        let state = state_with_admin(AdminConfig {
+            password_hash: Some(hash_password("secret-pw").unwrap()),
+            receipt_key: Some(key.clone()),
+            ..AdminConfig::default()
+        });
+        add_reader(&state, "counter", "saman-ssp1126", json!({ "host": "192.168.1.50" }));
+        let before = receipt_posture(&state);
+        let reply = attest(&state, "counter", "saman-ssp1126", "purchase", &json!({ "mainAmount": 10000 }), before, json!({ "ok": true }));
+        let claims = verify_hs256(reply["attestation"].as_str().expect("signed"), &key);
+        assert_eq!((claims["provider"].as_str(), claims["providerKind"].as_str()), (Some("counter"), Some("saman-ssp1126")));
+        let s = state.settings.get();
+        assert_eq!(claims["posture"]["instanceDigests"]["counter"], json!(crate::posture::digest_of(&s, "counter")));
+        assert_eq!(claims["posture"]["securityDigest"], json!(crate::posture::security_digest(&s)), "the active reader's, as before");
+    }
+
+    /// A receiver that recorded reader B (its name and fingerprint) can never take A's receipt for B's.
+    #[tokio::test]
+    async fn one_readers_receipt_never_passes_as_anothers() {
+        let key = ReceiptKey::generate(None).unwrap();
+        let state = state_with_admin(AdminConfig { receipt_key: Some(key.clone()), ..AdminConfig::default() });
+        add_reader(&state, "landau", "saman-ssp1126", json!({ "host": "192.168.1.40" }));
+        add_reader(&state, "counter", "saman-ssp1126", json!({ "host": "192.168.1.50" }));
+        let recorded = ("landau", crate::posture::digest_of(&state.settings.get(), "landau"));
+        let reply = attest(&state, "counter", "saman-ssp1126", "purchase", &json!({}), receipt_posture(&state), json!({ "ok": true }));
+        let claims = verify_hs256(reply["attestation"].as_str().unwrap(), &key);
+        let provider = claims["provider"].as_str().unwrap();
+        assert_ne!(provider, recorded.0);
+        assert_ne!(claims["posture"]["instanceDigests"][provider], json!(recorded.1));
+    }
+
+    /// Adding the shop's own reader leaves the device fingerprint a receiver recorded.
+    #[tokio::test]
+    async fn adding_a_reader_leaves_the_device_digest() {
+        let state = test_state();
+        let (_, before) = send(&state, "GET", "/api/v1/events", None, None).await;
+        let (status, _) = send(&state, "POST", "/api/v1/providers", None, Some(json!({ "id": "counter", "kind": "saman-ssp1126" }))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, after) = send(&state, "GET", "/api/v1/events", None, None).await;
+        assert_eq!(before["posture"]["securityDigest"], after["posture"]["securityDigest"]);
+        assert!(after["posture"]["instanceDigests"]["counter"].is_string());
+    }
+
     #[tokio::test]
     async fn an_ordinary_receipt_says_the_posture_did_not_move() {
         let key = ReceiptKey::generate(None).unwrap();
@@ -1990,9 +2050,10 @@ mod tests {
             auto_lock_minutes: 15,
             security_digest: "sha256:before".into(),
             active_provider: "sandbox".into(),
+            instance_digests: Default::default(),
         };
         let after = crate::posture::Posture { security_digest: "sha256:after".into(), ..before.clone() };
-        let reply = sign_receipt(&key, None, "sandbox", "purchase", &json!({}), &before, &after, json!({ "responseCode": "00" }));
+        let reply = sign_receipt(&key, None, "sandbox", "sandbox", "purchase", &json!({}), &before, &after, json!({ "responseCode": "00" }));
         let claims = verify_hs256(reply["attestation"].as_str().unwrap(), &key);
         assert_eq!(claims["postureChanged"], true);
         assert_eq!(claims["posture"]["securityDigest"], "sha256:before");

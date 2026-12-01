@@ -139,6 +139,7 @@ mod tests {
             auto_lock_minutes: 15,
             security_digest: "sha256:abc".into(),
             active_provider: "sandbox".into(),
+            instance_digests: Default::default(),
         }
     }
 
