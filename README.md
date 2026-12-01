@@ -162,9 +162,11 @@ removed only when it is neither the active one nor in the middle of a sale. Any 
 nothing of what the reader drives: read its `kind` (and a receipt's `providerKind`).
 
 Settings from 1.2 become one reader per kind, named after it, so every URL a caller used still
-answers. The file keeps 1.2's `providers.configs` beside the readers, so a rollback to 1.2 still
-finds its terminal; a 1.2-shaped `PUT /api/v1/settings` changes those readers' settings and
-never removes another reader.
+answers. The file keeps a copy of those readers' settings in 1.2's `providers.configs`, so a
+rollback to 1.2 still finds its terminal; this version never reads that copy — edit
+`providers.instances`. A `PUT /api/v1/settings` that leaves out `providers.instances` (1.2's
+shape, or `active` alone) keeps every reader; one that sends it replaces the list, so read the
+settings fresh right before writing them.
 
 ## API
 

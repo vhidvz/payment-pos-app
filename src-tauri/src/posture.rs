@@ -186,8 +186,9 @@ impl Posture {
             && self.unlocked == other.unlocked
             && self.auto_lock_minutes == other.auto_lock_minutes
             && self.instance_digests.get(reader) == other.instance_digests.get(reader)
-            && (self.active_provider != reader
-                || (other.active_provider == reader && self.security_digest == other.security_digest))
+            // Becoming the active reader mid-sale is a change as much as ceasing to be it.
+            && (self.active_provider == reader) == (other.active_provider == reader)
+            && (self.active_provider != reader || self.security_digest == other.security_digest)
     }
 }
 
@@ -314,6 +315,12 @@ mod tests {
         assert!(!posture_of(&base).same_for(&posture_of(&own), "sandbox"), "its own config changed");
         assert!(!posture_of(&base).same_for(&locked_open, "sandbox"), "the lock opened");
         assert!(!posture_of(&base).same_for(&posture_of(&other), "counter"), "a reader that appeared mid-sale");
+
+        // Second review M-1: a reader made active mid-sale has moved too, not only one made inactive.
+        let mut saman_active = settings();
+        saman_active.providers.active = "saman-ssp1126".into();
+        assert!(!posture_of(&saman_active).same_for(&posture_of(&base), "sandbox"), "sandbox became active");
+        assert!(!posture_of(&base).same_for(&posture_of(&saman_active), "sandbox"), "sandbox stopped being active");
     }
 
     /// Q-1: the shop adding, changing or removing its own reader never moves the fingerprint

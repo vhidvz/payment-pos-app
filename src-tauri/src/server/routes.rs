@@ -323,10 +323,15 @@ async fn put_settings(
     crate::settings::validate(&body).map_err(settings_failure)?;
     let readers = plan_readers(&state, &body.providers.instances).await?;
     let before = state.settings.get();
-    let next = state
-        .settings
-        .update(|s| *s = body)
-        .map_err(settings_failure)?;
+    let next = match state.settings.update(|s| *s = body) {
+        Ok(next) => next,
+        // The file was not written (a full disk, a folder it cannot write, a newer version's
+        // file): the live readers must not stay on a configuration no fingerprint shows.
+        Err(e) => {
+            readers.undo().await;
+            return Err(settings_failure(e));
+        }
+    };
     readers.apply(&state);
     let server_restarting = before.server != next.server;
     Ok(Json(SettingsUpdateResponse {
@@ -335,20 +340,24 @@ async fn put_settings(
     }))
 }
 
-/// A settings body read against the settings there are, so a caller that does not know about
-/// named readers — an older console or script, or a page opened before a reader was added —
-/// never deletes one:
+/// A settings body read against the settings there are, so a caller that does not send the
+/// readers — an older console or script, or one that sets only the active reader — never
+/// deletes one:
 /// - no `providers` at all: the readers and the active one stay as they are;
-/// - 1.2's shape (`providers.configs`): each entry changes the configuration of the reader of
-///   that name, if there is one; no reader is added or removed;
+/// - `providers` without `instances` (1.2's `configs`, or `active` alone): the readers stay;
+///   `active` is taken if given, and each `configs` entry changes the configuration of the
+///   reader of that name, if there is one;
 /// - a reader whose `config` is `null`: it keeps the one it has, in the file as well as live.
+///
+/// A body that does send `instances` replaces the list — this is "replace all settings" — so a
+/// script doing GET then PUT while someone adds a reader removes it; read fresh before writing.
 fn settings_body(mut raw: Value, current: &Settings) -> Result<Settings, ApiFailure> {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, "invalid_settings", format!("invalid settings: {e}"));
     let providers = raw.as_object_mut().and_then(|o| o.remove("providers"));
     let mut body: Settings = serde_json::from_value(raw).map_err(|e| bad(e.to_string()))?;
     body.providers = match providers {
         None => current.providers.clone(),
-        Some(p) if p.get("configs").is_some() && p.get("instances").is_none() => {
+        Some(p) if p.get("instances").is_none() => {
             let mut kept = current.providers.clone();
             if let Some(active) = p.get("active").and_then(Value::as_str) {
                 kept.active = active.to_string();
@@ -377,9 +386,27 @@ fn reader_failure(id: &str, e: ProviderError) -> ApiFailure {
 struct ReaderChanges {
     add: Vec<std::sync::Arc<dyn Provider>>,
     remove: Vec<String>,
+    /// Live readers already given their new configuration, each with the one it had.
+    applied: Vec<(std::sync::Arc<dyn Provider>, Value)>,
+}
+
+/// Give each live reader back the configuration it had, newest change first. A reader that
+/// cannot take it back is logged: it stays on the new configuration until the next restart
+/// reads the file.
+async fn put_back(applied: &[(std::sync::Arc<dyn Provider>, Value)]) {
+    for (reader, old) in applied.iter().rev() {
+        if let Err(e) = reader.set_config(old.clone()).await {
+            tracing::error!("reader '{}' could not be put back after a refused write: {e}", reader.id());
+        }
+    }
 }
 
 impl ReaderChanges {
+    /// The save failed after the live readers were changed: they go back to what the file says.
+    async fn undo(&self) {
+        put_back(&self.applied).await;
+    }
+
     fn apply(self, state: &AppState) {
         for id in &self.remove {
             state.registry.remove(id);
@@ -453,16 +480,12 @@ async fn plan_readers(
     let mut applied: Vec<(std::sync::Arc<dyn Provider>, Value)> = Vec::new();
     for (live, inst, was) in changed {
         if let Err(e) = live.set_config(inst.config.clone()).await {
-            for (reader, old) in applied.into_iter().rev() {
-                if let Err(undo) = reader.set_config(old).await {
-                    tracing::error!("reader '{}' could not be put back after a refused write: {undo}", reader.id());
-                }
-            }
+            put_back(&applied).await;
             return Err(reader_failure(&inst.id, e));
         }
         applied.push((live, was));
     }
-    Ok(ReaderChanges { add, remove })
+    Ok(ReaderChanges { add, remove, applied })
 }
 
 /// A reader may not go while it is transacting, or while it holds a card-first sale open
@@ -1058,13 +1081,15 @@ async fn put_provider_config(
     let mut next = state.settings.get();
     next.providers.set_config(&id, body.clone());
     crate::settings::validate(&next).map_err(settings_failure)?;
+    let was = p.get_config().await;
     p.set_config(body.clone()).await.map_err(provider_error)?;
-    state
-        .settings
-        .update(|s| {
-            s.providers.set_config(&id, body.clone());
-        })
-        .map_err(settings_failure)?;
+    if let Err(e) = state.settings.update(|s| {
+        s.providers.set_config(&id, body.clone());
+    }) {
+        // Not saved, so not live either (see `put_settings`).
+        put_back(&[(p, was)]).await;
+        return Err(settings_failure(e));
+    }
     Ok(Json(p.get_config().await))
 }
 
@@ -1668,6 +1693,69 @@ mod tests {
         let (status, _) = send(&state, "PUT", "/api/v1/settings", None, Some(body)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(state.settings.get().providers.config_of("sandbox")["terminalId"], "SBX00007");
+        let live = state.registry.get("sandbox").unwrap().get_config().await;
+        assert_eq!(live["terminalId"], "SBX00007", "the live reader agrees with the file");
+    }
+
+    /// Second review M-3: a `providers` object with no `instances` — a script setting only the
+    /// active reader — keeps every reader; it does not rebuild the list from defaults.
+    #[tokio::test]
+    async fn a_providers_body_without_readers_keeps_them() {
+        let state = test_state();
+        let (status, _) = send(&state, "POST", "/api/v1/providers", None, Some(json!({ "id": "counter", "kind": "sandbox" }))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mut body = serde_json::to_value(state.settings.get()).unwrap();
+        body["providers"] = json!({ "active": "saman-ssp1126" });
+        let (status, got) = send(&state, "PUT", "/api/v1/settings", None, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        let s = state.settings.get();
+        assert_eq!(s.providers.active, "saman-ssp1126");
+        assert!(s.providers.instance("counter").is_some() && state.registry.get("counter").is_some());
+    }
+
+    /// A test state whose settings folder the test can reach — to make the save itself fail.
+    #[cfg(unix)]
+    fn state_in_dir() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ledger-pos-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Arc::new(SettingsStore::at(dir.join("settings.json")));
+        let registry = Arc::new(ProviderRegistry::from_instances(&settings.get().providers.instances));
+        (AppState::new(settings, registry, Arc::new(AuthState::new(dir.join("admin.json")))), dir)
+    }
+
+    #[cfg(unix)]
+    fn read_only(dir: &std::path::Path, yes: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(if yes { 0o555 } else { 0o755 })).unwrap();
+    }
+
+    /// Second review I-1: the readers were changed, then the save itself failed (a full disk, a
+    /// folder the daemon cannot write): every live reader goes back to what the file says.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_settings_save_that_fails_puts_the_live_readers_back() {
+        let (state, dir) = state_in_dir();
+        let before = state.registry.get("sandbox").unwrap().get_config().await;
+        let mut next = state.settings.get();
+        next.providers.set_config("sandbox", json!({ "failRate": 0, "terminalId": "SBX00066" }));
+        read_only(&dir, true);
+        let (status, got) = send(&state, "PUT", "/api/v1/settings", None, Some(serde_json::to_value(&next).unwrap())).await;
+        read_only(&dir, false);
+        assert_ne!(status, StatusCode::OK, "{got}");
+        assert_eq!(state.registry.get("sandbox").unwrap().get_config().await, before, "the live reader stayed repointed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_config_save_that_fails_puts_the_live_reader_back() {
+        let (state, dir) = state_in_dir();
+        let before = state.registry.get("sandbox").unwrap().get_config().await;
+        read_only(&dir, true);
+        let (status, got) = send(&state, "PUT", "/api/v1/providers/sandbox/config", None,
+            Some(json!({ "failRate": 0, "terminalId": "SBX00066" }))).await;
+        read_only(&dir, false);
+        assert_ne!(status, StatusCode::OK, "{got}");
+        assert_eq!(state.registry.get("sandbox").unwrap().get_config().await, before);
     }
 
     /// Review M-4: the kinds a reader can be added as, whatever readers exist now.
@@ -2212,9 +2300,8 @@ mod tests {
         let state = state_with_admin(AdminConfig { receipt_key: Some(key.clone()), ..AdminConfig::default() });
         let same = json!({ "transport": "serial", "path": "/dev/ttyUSB0" });
         add_reader(&state, "landau", "saman-ssp1126", same.clone());
-        // A second reader can never share a terminal (validate refuses it), so write the state as
-        // a hand edit would; the receipt check must hold even then.
-        state.settings.update(|_| {}).unwrap();
+        // A second reader can never share a terminal (validate refuses it), so build the settings
+        // as a hand edit would; the receipt check must hold even then.
         let mut s = state.settings.get();
         s.providers.instances.push(crate::settings::ProviderInstance { id: "counter".into(), kind: "saman-ssp1126".into(), config: same });
         let (landau, counter) = (crate::posture::digest_of(&s, "landau"), crate::posture::digest_of(&s, "counter"));

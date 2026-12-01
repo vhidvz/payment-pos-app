@@ -643,6 +643,14 @@ mod tests {
         let mut fresh = Settings::default();
         fresh.providers.instances.push(saman("counter", Value::Null));
         assert!(validate(&fresh).is_ok(), "two readers not yet configured share nothing");
+
+        // Second review M-2: the console saves every field, an empty address included.
+        let mut no_address = Settings::default();
+        no_address.providers.set_config("saman-ssp1126", tcp(" ", 1197));
+        no_address.providers.instances.push(saman("counter", tcp("", 1197)));
+        no_address.providers.instances.push(saman("back", serial("")));
+        no_address.providers.instances.push(saman("side", serial("  ")));
+        assert!(validate(&no_address).is_ok(), "readers with no address yet point at no terminal");
     }
 
     /// Review M-2: a rollback to 1.2 reads this file leniently; it must still find the

@@ -236,10 +236,15 @@ pub fn endpoint_of(kind: &str, config: &Value) -> Option<String> {
         return None;
     }
     let c: saman::client::SamanConfig = serde_json::from_value(config.clone()).ok()?;
-    match c.transport.as_str() {
-        "serial" => Some(format!("serial:{}", c.path.trim().to_lowercase())),
-        _ => Some(format!("tcp:{}:{}", c.host.trim().to_lowercase(), c.port)),
+    // An empty address is a reader not set up yet (the console saves every field, blanks too).
+    let (scheme, address) = match c.transport.as_str() {
+        "serial" => ("serial", c.path.trim().to_lowercase()),
+        _ => ("tcp", c.host.trim().to_lowercase()),
+    };
+    if address.is_empty() {
+        return None;
     }
+    Some(if scheme == "serial" { format!("serial:{address}") } else { format!("tcp:{address}:{}", c.port) })
 }
 
 /// Every kind this build drives, with the name its readers show — what a reader can be added as.

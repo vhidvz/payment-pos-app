@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Settings keep readers as `providers.instances`; a 1.2 file or body becomes one reader per kind, named after it. @vhidvz
 - The device fingerprint stays the active reader's, exactly as in 1.2, so upgrading or adding a reader revokes no trust. @vhidvz
 - The settings file keeps 1.2's `providers.configs` beside the readers, so a rollback to 1.2 still finds its terminal. @vhidvz
-- A refused settings or config write leaves every live reader as it was; a 1.2-shaped write never removes a reader. @vhidvz
+- A refused or unsaved settings write leaves every live reader as it was; one without the readers keeps them. @vhidvz
 - `postureChanged` on a receipt reflects only the lock and that reader, not the shop's other readers. @vhidvz
 
 ## [1.2.1] - 2026-11-06
