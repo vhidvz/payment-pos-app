@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-02
+
 ### Fixed
 
 - The AppImage bundles only a verified AppRun: v1.3.0's was a CDN error page, so the app would not start. @vhidvz
@@ -82,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - initial release 🎉​🎊​.
 
-[unreleased]: https://github.com/vhidvz/payment-pos-app/compare/v1.3.0...HEAD
+[unreleased]: https://github.com/vhidvz/payment-pos-app/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/vhidvz/payment-pos-app/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/vhidvz/payment-pos-app/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/vhidvz/payment-pos-app/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/vhidvz/payment-pos-app/compare/v1.1.1...v1.2.0
