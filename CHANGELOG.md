@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The AppImage bundles only a verified AppRun: v1.3.0's was a CDN error page, so the app would not start. @vhidvz
+- `check-appimage` fails the release run when the AppImage's entry program is not an ELF binary. @vhidvz
+- The release build retries when a tool download fails, as the Windows NSIS download did for v1.3.0. @vhidvz
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
