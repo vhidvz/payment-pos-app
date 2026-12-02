@@ -57,8 +57,8 @@ pnpm tauri build
 
 The first build compiles Rust from scratch — give it a few minutes. Installers
 land in `src-tauri/target/release/bundle/`. `node scripts/check-appimage.mjs` checks that an
-AppImage carries no library that must come from the host (today: `libwayland`); the release
-workflow runs it on every build.
+AppImage carries no library that must come from the host (today: `libwayland`) and that its
+entry program is a real binary; the release workflow runs it on every build.
 
 `pnpm dev` serves the console in a browser against the API on port 4373; set
 `VITE_LEDGER_API=http://127.0.0.1:<port>` to point it at a `posd` started elsewhere.
@@ -382,6 +382,7 @@ because the posture travels with every sale.
 | API offline | Another program holds the port, or `posd` is still starting — the console's sidebar says which; if the port is taken, change it in Settings. |
 | Forgot the password | *Security → Remove password*, or `sudo posd admin clear-password` on the machine. |
 | Blank window right after start (Linux AppImage 1.0.0) | That AppImage bundled an old `libwayland` that stops a newer Mesa from loading its EGL (`Could not create default EGL display: EGL_BAD_PARAMETER`). Use a newer AppImage — builds now take it from the host. |
+| `AppRun.wrapped: line 2: syntax error near unexpected token` (Linux AppImage 1.3.0) | The first 1.3.0 AppImage carried a download error page in place of its program. Download the AppImage from the release again — it has been rebuilt. |
 
 ## Security notes
 

@@ -1,5 +1,18 @@
 /**
- * Patch Tauri's linuxdeploy GTK plugin before the AppImage is bundled. Two fixes:
+ * Prepare Tauri's cached AppImage tools before the AppImage is bundled. Three fixes:
+ *
+ * 0. **Only a verified AppRun** (always). The bundler downloads `AppRun-<arch>` when it is not
+ *    cached and copies it into the AppImage as its program, never checking what it got. For
+ *    v1.3.0 GitHub's CDN answered with an HTML error page (`Error 618 jwt:expired`, a status
+ *    outside 4xx/5xx, so the download "succeeded") and the AppImage shipped it. This fetches it
+ *    first — status and ELF header checked, retried — and replaces a cached copy that is not an
+ *    ELF binary. When no verified copy can be had it fails the build in CI (where tauri-action's
+ *    `retryAttempts` runs the build again); elsewhere it only warns, the bundler tries its own
+ *    download, and `scripts/check-appimage.mjs` catches a bad result. The linuxdeploy tools are
+ *    fetched the same unchecked way; a corrupt one fails loudly, but stays cached and fails every
+ *    retry too, so a cached copy that is not an ELF binary is removed first.
+ *
+ * Then it patches the linuxdeploy GTK plugin:
  *
  * 1. **Never ship libwayland** (always). The AppImage is built on an old distribution so it
  *    runs on more of them, and linuxdeploy copies that distribution's `libwayland-*` in. But
@@ -21,15 +34,17 @@
  *    lost by skipping that copy: the loaders are inside `libgdk_pixbuf-2.0.so`.
  *
  * Runs as `beforeBundleCommand`. Tauri downloads the plugin only when it is not cached, so
- * this fetches it first and patches the cached copy. It never fails the build; when it
+ * this fetches it first and patches the cached copy. The patch never fails the build; when it
  * cannot patch, it says so, and `scripts/check-appimage.mjs` catches an AppImage that still
  * carries libwayland.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, chmodSync, renameSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { homedir, platform } from 'node:os'
+import { arch as osArch, homedir, platform } from 'node:os'
 import { join, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { isElf } from './check-appimage.mjs'
 
 const PLUGIN_URL =
   'https://raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh'
@@ -66,6 +81,69 @@ export function patchGtkPlugin(script, { pixbufMissing }) {
   return out
 }
 
+/**
+ * Make `<cache>/AppRun-<arch>` an ELF binary: keep a cached one that is, otherwise download it,
+ * one try plus one per delay. Rejects, with every attempt's reason, when no try yields one —
+ * and then leaves no file behind, so nothing unverified is bundled from the cache.
+ */
+export async function ensureAppRun({ cache, arch, fetch = globalThis.fetch, delays = [5_000, 20_000] }) {
+  const file = join(cache, `AppRun-${arch}`)
+  if (existsSync(file)) {
+    if (isElf(readFileSync(file))) return 'cached'
+    rmSync(file, { force: true })
+  }
+  const url = `https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}`
+  const reasons = []
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    if (attempt) await sleep(delays[attempt - 1])
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(60_000) })
+      if (!res.ok) {
+        reasons.push(`HTTP ${res.status}`)
+        continue
+      }
+      const bytes = Buffer.from(await res.arrayBuffer())
+      if (!isElf(bytes)) {
+        const preview = bytes.toString('utf8').replace(/\s+/g, ' ').trim().slice(0, 60)
+        reasons.push(`HTTP ${res.status} but not an ELF binary: "${preview}"`)
+        continue
+      }
+      mkdirSync(cache, { recursive: true })
+      const part = `${file}.part`
+      writeFileSync(part, bytes)
+      chmodSync(part, 0o755)
+      renameSync(part, file)
+      return 'fetched'
+    } catch (e) {
+      reasons.push(e.message)
+    }
+  }
+  throw new Error(`could not download a verified AppRun-${arch} from ${url}: ${reasons.join('; ')}`)
+}
+
+/**
+ * Remove the bundler's cached linuxdeploy tools that are not ELF binaries, and return their names.
+ * Each is downloaded the same unchecked way as AppRun, but only when absent: a CDN error page
+ * cached as one fails every later build with an exec format error. Removed, the next build (or
+ * tauri-action's retry) downloads it again.
+ */
+export function dropCorruptTools({ cache, arch }) {
+  const names = [`linuxdeploy-${arch === 'i686' ? 'i386' : arch}.AppImage`, 'linuxdeploy-plugin-appimage.AppImage']
+  return names.filter((name) => {
+    const file = join(cache, name)
+    if (!existsSync(file) || isElf(readFileSync(file))) return false
+    rmSync(file, { force: true })
+    return true
+  })
+}
+
+/** The bundler's name for the target's architecture: the target triple's first part. */
+function toolsArch() {
+  const triple = process.env.TAURI_ENV_TARGET_TRIPLE
+  const first = triple ? triple.split('-')[0] : { x64: 'x86_64', arm64: 'aarch64', ia32: 'i686' }[osArch()]
+  return first?.startsWith('armv7') ? 'armhf' : first
+}
+
 function pixbufDirMissing() {
   try {
     const dir = execFileSync('pkg-config', ['--variable=gdk_pixbuf_binarydir', 'gdk-pixbuf-2.0'], {
@@ -81,6 +159,24 @@ async function main() {
   if (platform() !== 'linux') {
     console.log('prepare-appimage-plugin: nothing to do (not Linux)')
     return
+  }
+  const arch = toolsArch()
+  if (arch) {
+    for (const name of dropCorruptTools({ cache: CACHE, arch })) {
+      console.log(`prepare-appimage-plugin: removed the cached ${name}: not an ELF binary, the bundler downloads it again`)
+    }
+  }
+  try {
+    if (!arch) throw new Error(`no AppRun for this architecture (${osArch()}) is known`)
+    const how = await ensureAppRun({ cache: CACHE, arch })
+    console.log(`prepare-appimage-plugin: AppRun-${arch} ${how === 'cached' ? 'cached and verified' : 'downloaded and verified'}`)
+  } catch (e) {
+    if (process.env.CI) {
+      console.error(`prepare-appimage-plugin: ${e.message}; an AppImage bundled now would not start`)
+      process.exitCode = 1
+      return
+    }
+    console.warn(`prepare-appimage-plugin: WARNING ${e.message}; run scripts/check-appimage.mjs on the AppImage`)
   }
   if (!existsSync(PLUGIN)) {
     mkdirSync(CACHE, { recursive: true })
